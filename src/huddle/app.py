@@ -34,6 +34,7 @@ from huddle.coordinator.downloads import DownloadService
 from huddle.coordinator.service import ClusterService
 from huddle.discovery import ROLE_COORDINATOR, ROLE_NODE, Advertiser, Identity, ZeroconfLan
 from huddle.membership import Lan, Membership, NodeReport, Role
+from huddle.sameorigin import SameOriginMiddleware
 from huddle.state import StateStore
 from huddle.web import STATIC_DIR
 
@@ -133,6 +134,7 @@ def create_app(config: HuddleConfig, *, lan_factory: LanFactory | None = None) -
                 await accounts.close()
 
     app = FastAPI(title="Huddle", version=__version__, lifespan=lifespan)
+    app.add_middleware(SameOriginMiddleware)
     app.add_exception_handler(ProxyError, proxy_error_response)
     app.state.service = service
     app.state.cluster = cluster

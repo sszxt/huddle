@@ -30,6 +30,7 @@ from huddle.discovery import ROLE_WORKER, Advertiser, load_identity
 from huddle.hardware import NodeHardware
 from huddle.membership import NodeReport, ReportProvider
 from huddle.process import ProcessError
+from huddle.sameorigin import SameOriginMiddleware
 from huddle.system import SystemInfo, probe_system
 
 log = logging.getLogger("huddle")
@@ -190,6 +191,7 @@ def create_app(config: HuddleConfig) -> FastAPI:
             await service.stop_rpc()
 
     app = FastAPI(title="Huddle agent", version=__version__, lifespan=lifespan)
+    app.add_middleware(SameOriginMiddleware)
     app.state.service = service
     app.include_router(
         build_router(service, lambda: worker_report(service, identity.id, version["llamacpp"]))

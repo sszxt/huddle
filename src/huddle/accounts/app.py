@@ -22,7 +22,6 @@ import re
 import time
 from functools import partial
 from typing import Any
-from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -37,6 +36,7 @@ from huddle.accounts.store import (
     User,
 )
 from huddle.config import AccountsConfig
+from huddle.sameorigin import is_cross_site
 
 log = logging.getLogger("huddle.accounts")
 
@@ -245,11 +245,12 @@ async def _json[M: BaseModel](request: Request, model: type[M], limit: int = 2**
 
 
 def _same_origin(request: Request) -> None:
-    """Refuse a write that a browser says came from another site."""
-    if request.method in ("GET", "HEAD", "OPTIONS"):
-        return
-    origin = request.headers.get("origin")
-    if origin and urlsplit(origin).netloc != request.headers.get("host"):
+    """Refuse a write that a browser says came from another site.
+
+    The app-wide ``SameOriginMiddleware`` does this for every route; this
+    keeps the accounts router safe wherever it is mounted.
+    """
+    if is_cross_site(request.method, request.headers):
         raise HTTPException(status_code=403, detail="cross-site request refused")
 
 
