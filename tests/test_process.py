@@ -121,6 +121,36 @@ async def test_startup_logs_survive_a_flood_of_later_output(tmp_path: Path) -> N
     assert process.startup_logs()[0] == "STARTUP marker"
 
 
+async def test_an_overlong_line_does_not_stop_the_output_being_read(tmp_path: Path) -> None:
+    """A line past the reader's limit must not kill the drain.
+
+    llama.cpp at ``-lv 5`` can print a whole prompt on one line. If draining
+    stopped there, nothing would read the pipe again: once the OS pipe buffer
+    filled, the child would block on its next write and the cluster would hang
+    with no error anywhere.
+    """
+    script = tmp_path / "long_line.py"
+    script.write_text(
+        "import sys\n"
+        "sys.stdout.write('x' * 300_000 + '\\n')\n"
+        "for i in range(2000): print(f'after {i}', flush=True)\n"
+        "print('done', flush=True)\n"
+    )
+    process = ManagedProcess("long", [sys.executable, str(script)], log_capacity=50)
+    await process.start()
+    try:
+        deadline = asyncio.get_running_loop().time() + 20
+        while not any(line == "done" for line in process.logs()):
+            assert asyncio.get_running_loop().time() < deadline, (
+                f"output stopped being read; last lines: {process.logs()[-3:]}"
+            )
+            await asyncio.sleep(0.1)
+    finally:
+        await process.stop()
+    assert process.returncode == 0
+    assert any("too long" in line for line in process.logs()), "the drop must be visible"
+
+
 async def test_pinned_lines_survive_any_amount_of_output(tmp_path: Path) -> None:
     """Placement is printed mid-run, then buried; it must still be recoverable."""
     import re

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import httpx
 import pytest
 
@@ -70,6 +72,34 @@ async def test_start_rejects_missing_model(huddle_config: HuddleConfig) -> None:
             response = await http.post("/agent/backend/start", json={"model": "absent.gguf"})
             assert response.status_code == 409
             assert "model not found" in response.json()["detail"]
+
+
+async def test_a_missing_llama_server_is_a_409_with_the_reason(
+    huddle_config: HuddleConfig, tmp_path: Path
+) -> None:
+    huddle_config.backend.autostart = False
+    huddle_config.binaries.llama_server = tmp_path / "not-installed" / "llama-server"
+    app = create_app(huddle_config)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://huddle.test") as http:
+            response = await http.post("/agent/backend/start")
+    assert response.status_code == 409
+    assert "llama-server binary not found" in response.json()["detail"]
+
+
+async def test_a_missing_rpc_server_is_a_409_a_borrowing_head_can_explain(
+    huddle_config: HuddleConfig, tmp_path: Path
+) -> None:
+    huddle_config.backend.autostart = False
+    huddle_config.binaries.rpc_server = tmp_path / "not-installed" / "ggml-rpc-server"
+    app = create_app(huddle_config)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://huddle.test") as http:
+            response = await http.post("/agent/rpc/start")
+    assert response.status_code == 409
+    assert "rpc-server binary not found" in response.json()["detail"]
 
 
 async def test_logs_survive_a_failed_start(huddle_config: HuddleConfig, tmp_path: object) -> None:

@@ -144,17 +144,13 @@ class AccountStore:
 
     def open(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fresh = not self.path.exists()
+        self._restrict_permissions()
         conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=5000")
-        if fresh:
-            # Password hashes and everyone's chats: readable by this user only.
-            with contextlib.suppress(OSError):
-                os.chmod(self.path, 0o600)
         self._conn = conn
         with self._tx() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -168,6 +164,22 @@ class AccountStore:
                         db.execute(statement)
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             db.execute("DELETE FROM sessions WHERE expires_at <= ?", (_now(),))
+
+    def _restrict_permissions(self) -> None:
+        """Password hashes and everyone's chats: readable by this user only.
+
+        The file is created here, before SQLite opens it, because SQLite gives
+        the ``-wal`` and ``-shm`` files it makes beside the database the
+        database's own permissions, and in WAL mode recent writes live in the
+        ``-wal`` file. Chmod-ing the database after connecting, as this once
+        did, left those two at the umask's 0644. Existing files are tightened
+        on every open, which repairs a database created that way.
+        """
+        with contextlib.suppress(OSError):
+            os.close(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600))
+        for suffix in ("", "-wal", "-shm"):
+            with contextlib.suppress(OSError):
+                os.chmod(f"{self.path}{suffix}", 0o600)
 
     def close(self) -> None:
         with self._lock:

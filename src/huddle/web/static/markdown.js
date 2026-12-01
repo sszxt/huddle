@@ -42,10 +42,21 @@ function renderInline(tokens) {
         case "link": {
           const title = token.title ? ` title="${escapeHtml(token.title)}"` : "";
           const body = token.tokens ? renderInline(token.tokens) : escapeHtml(token.text);
-          return `<a href="${escapeHtml(token.href)}" target="_blank" rel="nofollow"${title}>${body}</a>`;
+          // noreferrer: the Referer would tell the linked site this node's LAN address.
+          return `<a href="${escapeHtml(token.href)}" target="_blank" rel="noopener noreferrer nofollow"${title}>${body}</a>`;
         }
         case "image":
-          return `<img src="${escapeHtml(token.href)}" alt="${escapeHtml(token.text)}">`;
+          // Model output is not trusted: an image the browser fetches as soon as
+          // it renders can carry the chat to any server in its URL (a prompt
+          // injection in a pasted document can ask for exactly that). Inline
+          // data: images fetch nothing; anything else is a link to click.
+          if (/^data:image\//i.test(token.href)) {
+            return `<img src="${escapeHtml(token.href)}" alt="${escapeHtml(token.text)}">`;
+          }
+          return (
+            `<a href="${escapeHtml(token.href)}" target="_blank" rel="noopener noreferrer nofollow">` +
+            `[image: ${escapeHtml(token.text || token.href)}]</a>`
+          );
         case "strong":
           return `<strong>${renderInline(token.tokens)}</strong>`;
         case "em":

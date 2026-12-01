@@ -26,6 +26,28 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy
 
+      # install.sh is piped into sh on every PC; shellcheck ships on the runner.
+      - name: Shell scripts
+        run: |
+          sh -n install.sh
+          shellcheck --severity=warning install.sh scripts/*.sh scripts/ui-smoke/*.sh
+
+      # The installer installs at these versions; a stale file installs old ones.
+      - name: constraints.txt matches uv.lock
+        run: |
+          uv export --locked --no-dev --no-hashes --no-emit-project --format requirements.txt -o constraints.txt
+          git diff --exit-code constraints.txt
+
+      # Every pinned checksum is one `huddle setup` demands of a download. GitHub
+      # publishes each asset's sha256, so this needs no download.
+      - name: llama.cpp pin matches the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release="$(sed -n 's/^LLAMACPP_RELEASE=//p' src/huddle/llamacpp.pin)"
+          gh api "repos/ggml-org/llama.cpp/releases/tags/$release" > "$RUNNER_TEMP/release.json"
+          uv run python scripts/check-pin.py "$RUNNER_TEMP/release.json"
+
       # Everything here runs against the fake llama.cpp binaries in tests/fakes;
       # a green run says the code does what it was told, not that a cluster works.
       - run: uv run pytest -q --cov=huddle
@@ -33,3 +55,31 @@ jobs:
       # Which lines the fakes never reach, on the run's summary page.
       - name: Coverage summary
         run: uv run coverage report --format=markdown --skip-covered >> "$GITHUB_STEP_SUMMARY"
+
+  ui:
+    # The web UI in a real browser, against the fake binaries: it renders under
+    # the Content-Security-Policy, sign-up and a streamed chat work end to end,
+    # dialogs respect the keyboard, and deletes stick. scripts/ui-smoke/ runs
+    # the same check locally.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      # The check needs Node 22+ for its built-in WebSocket client.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: uv sync --locked
+      - name: Drive the web UI in headless Chrome
+        env:
+          # Ubuntu's runners restrict the user namespaces Chrome's sandbox uses.
+          UI_SMOKE_NO_SANDBOX: "1"
+        run: |
+          sh scripts/ui-smoke/serve-fake.sh 8765 > "$RUNNER_TEMP/serve.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            curl -fs http://127.0.0.1:8765/health | grep -q '"status":"ok"' && break
+            sleep 1
+          done
+          node scripts/ui-smoke/check.mjs "$(command -v google-chrome)" http://127.0.0.1:8765 \
+            || { cat "$RUNNER_TEMP/serve.log"; exit 1; }

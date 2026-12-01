@@ -31,9 +31,10 @@ from huddle.discovery import Identity, load_identity
 from huddle.gguf import ModelInfo, read_gguf
 from huddle.hardware import NodeHardware, probe
 from huddle.llamacpp import detect_out_of_memory
-from huddle.membership import Membership
+from huddle.membership import Member, Membership
 from huddle.process import ProcessError
 from huddle.state import StateStore
+from huddle.tasks import spawn
 
 # Marks a request one node passes on to another, so it is never passed on again.
 FORWARDED_HEADER = "X-Huddle-Forwarded"
@@ -42,6 +43,12 @@ log = logging.getLogger("huddle.cluster")
 
 # e.g. model-00002-of-00005.gguf
 _SHARD = re.compile(r"-\d{5}-of-\d{5}\.gguf$")
+
+# Reaching another node's agent on a LAN takes milliseconds. Without a connect
+# limit, a node that just lost power holds a call for the OS's own timeout
+# (minutes), and several of these calls are made while holding the cluster lock.
+_CONNECT_TIMEOUT = 5.0
+_PEER_TIMEOUT = httpx.Timeout(5.0, connect=_CONNECT_TIMEOUT)
 
 
 class PeersNotReady(ProcessError):
@@ -159,6 +166,16 @@ class ClusterService:
         # Consecutive checks that found a worker gone. Two in a row are needed,
         # so a single slow answer does not restart a healthy cluster.
         self._worker_strikes = 0
+        # When each worker (by peer name) last answered as ours and running.
+        # Its agent stops it once this head has not renewed for
+        # rpc.lease_timeout, so past that, silence means gone.
+        self._worker_seen: dict[str, float] = {}
+        # Bumped by every stop. A start that finishes after a stop arrived
+        # must not undo it: see `_claim_start`.
+        self._stops = 0
+        # The model a start is loading right now, for as long as it is. The
+        # lock alone cannot say "loading": a stop's teardown holds it too.
+        self._loading: str | None = None
 
     @property
     def headers(self) -> dict[str, str]:
@@ -204,14 +221,18 @@ class ClusterService:
             model=self.backend.status().model,
             head_node=self.config.node.name,
             head_id=self.identity.id,
-            requested_model=self._model_name if self._desired else None,
+            requested_model=self._loading or (self._model_name if self._desired else None),
             workers=[peer.name for peer in self._started_workers],
             plan=self._plan,
             desired=self._desired,
             restarts=self._restarts,
             last_failure=self._last_failure,
             supervising=self._watcher is not None and not self._watcher.done(),
-            starting=self._desired and not self.backend.running and self._lock.locked(),
+            # Any start: autostart, a restart, and one a person asked for. The
+            # last used to read as "not starting" (it marks the cluster wanted
+            # only once it is up), so /health said backend_down for the whole
+            # of a manual load and the API told callers to load a model.
+            starting=self._loading is not None and not self.backend.running,
         )
 
     async def build_plan(
@@ -222,8 +243,14 @@ class ClusterService:
         extra_reserve: Mapping[str, float] | None = None,
     ) -> ClusterPlan:
         """Work out where layers should go, without starting anything."""
-        info: ModelInfo = read_gguf(self.config.models.resolve(model))
-        local = probe(self.config.node.name, self.config.binaries.llama_server)
+        # Both off the event loop: the probe runs llama-server and nvidia-smi
+        # (seconds), and a plan happens on every start, retry and restart. On
+        # the loop, every streaming reply and every peer's 2 s state poll on
+        # this node would stall meanwhile.
+        info: ModelInfo = await asyncio.to_thread(read_gguf, self.config.models.resolve(model))
+        local = await asyncio.to_thread(
+            probe, self.config.node.name, self.config.binaries.llama_server
+        )
         if self.membership is not None:
             # The live table, not a browse: it already knows who is up and who
             # is free, and a browse would cost seconds on every plan. Asked
@@ -245,13 +272,34 @@ class ClusterService:
 
     async def start(self, model: str | None = None) -> ClusterStatus:
         """Start workers, then the head, and roll back if the head fails."""
+        stops = self._stops
         async with self._lock:
+            if self.backend.running:
+                raise ProcessError("cluster is already running; stop it first")
+            # A head that died leaves its workers recorded and leased. Release
+            # them first, or this start appends to that list: the same peer
+            # twice, or one the new plan no longer uses kept leased for good.
+            await self._teardown()
             await self._start_locked(model)
-        self._mark_started_fresh()
-        self._remember()
+        self._claim_start(stops)
         # Report after the bookkeeping, not before: a status captured inside the
         # lock would still show the restarts and failure this start just cleared.
         return self.status()
+
+    def _claim_start(self, stops: int) -> None:
+        """Make a finished start the cluster's wanted state, unless a stop came meanwhile.
+
+        A stop that arrives during a load waits for the lock the load holds.
+        This runs the moment the load releases it, before the stop resumes, so
+        without the check it would mark the cluster wanted again: the stop
+        would tear the model down and the supervisor would bring it straight
+        back, counting a crash. In a handover, the old head would come back
+        while the new one starts, leaving two. The stop wins.
+        """
+        if self._stops != stops:
+            raise ProcessError("the cluster was stopped while this model was loading")
+        self._mark_started_fresh()
+        self._remember()
 
     def _still_waiting(self) -> bool:
         return self._peer_wait_until is not None and self._wait_left() > 0
@@ -330,7 +378,13 @@ class ClusterService:
         """
         if self.backend.running:
             raise ProcessError("cluster is already running; stop it first")
+        self._loading = model or self.config.models.default or "the default model"
+        try:
+            return await self._load_locked(model, wait_for_peers=wait_for_peers)
+        finally:
+            self._loading = None
 
+    async def _load_locked(self, model: str | None, *, wait_for_peers: bool) -> ClusterStatus:
         planner = self.config.planner
         extra: dict[str, float] = {}
         attempts = planner.oom_retries + 1
@@ -399,11 +453,11 @@ class ClusterService:
         cosmetic: a different model has different layer sizes, so reusing the old
         split would misjudge every device.
         """
+        stops = self._stops
         async with self._lock:
             await self._teardown()
             await self._start_locked(model)
-        self._mark_started_fresh()
-        self._remember()
+        self._claim_start(stops)
         return self.status()
 
     def _remember(self) -> None:
@@ -428,6 +482,7 @@ class ClusterService:
 
     async def stop(self) -> ClusterStatus:
         """Stop the head first, then the workers it depends on."""
+        self._stops += 1
         self._desired = False
         if self.state is not None:
             # Stopped, or handed over to another node: either way, this node
@@ -462,7 +517,7 @@ class ClusterService:
 
     def _start_watching(self) -> None:
         if self._watcher is None or self._watcher.done():
-            self._watcher = asyncio.create_task(self._watch())
+            self._watcher = spawn(self._watch(), name="supervisor")
 
     async def _stop_watching(self) -> None:
         if self._watcher is None:
@@ -567,11 +622,25 @@ class ClusterService:
             self._worker_strikes = 0
             return False
 
-        async with httpx.AsyncClient(timeout=5.0, headers=self.headers) as client:
+        plan = self._plan
+        now = asyncio.get_running_loop().time()
+        async with httpx.AsyncClient(timeout=_PEER_TIMEOUT, headers=self.headers) as client:
             states = [
                 (peer, await self._worker_state(client, peer)) for peer in self._started_workers
             ]
-        gone = [peer.name for peer, alive in states if alive is False]
+        gone = []
+        for peer, alive in states:
+            if alive:
+                self._worker_seen[peer.name] = now
+            elif alive is False:
+                gone.append(peer.name)
+            elif now - self._worker_seen.get(peer.name, now) > self.config.rpc.lease_timeout:
+                # No answer is not evidence by itself: an agent can be slow. But
+                # this long without one, the worker's own agent has stopped it
+                # (the lease ran out), or its PC is off. Either way the head is
+                # holding layers on a worker that is not there, and the next
+                # request would hang on a connection nothing will ever answer.
+                gone.append(f"{peer.name} (silent past its lease)")
         if not gone:
             self._worker_strikes = 0
             return False
@@ -581,11 +650,15 @@ class ClusterService:
             return False
         self._worker_strikes = 0
 
-        self._last_failure = (
-            f"worker lost on {', '.join(gone)}; the head cannot use its remote layers"
-        )
-        log.error("%s; restarting the cluster before a request fails", self._last_failure)
         async with self._lock:
+            # Decided before waiting for the lock: a model switch in between
+            # has a new plan with its own workers, which must not be torn down.
+            if self._plan is not plan or not self._desired:
+                return False
+            self._last_failure = (
+                f"worker lost on {', '.join(gone)}; the head cannot use its remote layers"
+            )
+            log.error("%s; restarting the cluster before a request fails", self._last_failure)
             await self.backend.stop()
         return True
 
@@ -643,6 +716,10 @@ class ClusterService:
         )
         try:
             async with self._lock:
+                # The peers were asked before waiting for the lock; a switch or
+                # stop in between already replaced or ended this plan.
+                if self._plan is not plan or not self._desired:
+                    return
                 await self._teardown()
                 await self._start_locked(self._model_name)
         except Exception as exc:
@@ -663,7 +740,11 @@ class ClusterService:
             self._restarts = 0
 
     async def _start_workers(self, peers: list[PeerConfig]) -> None:
-        async with httpx.AsyncClient(timeout=60.0, headers=self.headers) as client:
+        # A worker start answers once the worker listens: seconds. The connect
+        # limit keeps a peer that just lost power from holding the lock (and
+        # every other request waiting on it) for the OS's own connect timeout.
+        timeout = httpx.Timeout(60.0, connect=_CONNECT_TIMEOUT)
+        async with httpx.AsyncClient(timeout=timeout, headers=self.headers) as client:
             for peer in peers:
                 url = f"http://{peer.host}:{peer.agent_port}/agent/rpc/start"
                 try:
@@ -688,6 +769,7 @@ class ClusterService:
                     await self._stop_workers()
                     raise
                 self._started_workers.append(peer)
+                self._worker_seen[peer.name] = asyncio.get_running_loop().time()
         if self._started_workers:
             self._start_renewing()
 
@@ -710,13 +792,17 @@ class ClusterService:
             status = response.json()
         except (httpx.HTTPError, ValueError):
             return None
+        if response.status_code != 200 or not isinstance(status, dict):
+            # An error page is not a report that the worker stopped.
+            return None
         owner = status.get("owner_id")
         if owner is not None and owner != self.identity.id:
             return False
         return bool(status.get("running") or status.get("foreign"))
 
     async def _stop_workers(self) -> None:
-        async with httpx.AsyncClient(timeout=30.0, headers=self.headers) as client:
+        timeout = httpx.Timeout(30.0, connect=_CONNECT_TIMEOUT)
+        async with httpx.AsyncClient(timeout=timeout, headers=self.headers) as client:
             for peer in self._started_workers:
                 url = f"http://{peer.host}:{peer.agent_port}/agent/rpc/stop"
                 try:
@@ -725,12 +811,13 @@ class ClusterService:
                     # Worth logging but not worth failing a shutdown over.
                     log.warning("could not stop worker on %s: %s", peer.name, exc)
         self._started_workers = []
+        self._worker_seen.clear()
 
     # -- leases -------------------------------------------------------------------
 
     def _start_renewing(self) -> None:
         if self._renewer is None or self._renewer.done():
-            self._renewer = asyncio.create_task(self._renew_leases())
+            self._renewer = spawn(self._renew_leases(), name="lease renewal")
 
     async def _stop_renewing(self) -> None:
         if self._renewer is None:
@@ -748,7 +835,7 @@ class ClusterService:
         than a lease lasts.
         """
         interval = max(0.5, self.config.rpc.lease_timeout / 4)
-        async with httpx.AsyncClient(timeout=5.0, headers=self.headers) as client:
+        async with httpx.AsyncClient(timeout=_PEER_TIMEOUT, headers=self.headers) as client:
             while True:
                 await asyncio.sleep(interval)
                 for peer in list(self._started_workers):
@@ -773,7 +860,10 @@ class ClusterService:
                 log.info("handover: asking %s to stop serving", head.display)
                 url = f"http://{head.host}:{head.port}/cluster/stop"
                 try:
-                    async with httpx.AsyncClient(timeout=900.0) as client:
+                    # Stopping can wait on a load in progress there: minutes.
+                    # Reaching it at all should not.
+                    timeout = httpx.Timeout(900.0, connect=_CONNECT_TIMEOUT)
+                    async with httpx.AsyncClient(timeout=timeout) as client:
                         response = await client.post(url, headers={FORWARDED_HEADER: "1"})
                         response.raise_for_status()
                 except httpx.HTTPError as exc:
@@ -820,7 +910,41 @@ class ClusterService:
                 if resume is not None and self.state is not None:
                     self.state.clear_resume()
                 return
+            newer = self._newer_resume()
+            if newer is not None:
+                # After a power cut, every node that was ever asked to serve
+                # comes back meaning to. Each would leave the others out of its
+                # plan as heads, so both would run on their own GPUs alone,
+                # forever. The most recent decision is the one a person made
+                # last; the rest stand down and lend to it.
+                log.info(
+                    "not resuming %s: %s was asked to serve more recently", model, newer.display
+                )
+                if resume is not None and self.state is not None:
+                    self.state.clear_resume()
+                return
         await self.start_with_retry(model)
+
+    def _newer_resume(self) -> Member | None:
+        """Another live node about to resume a model it was asked for after ours.
+
+        Ties (the same second, which only a test produces) go to the larger id,
+        so exactly one node of any pair proceeds.
+        """
+        if self.membership is None:
+            return None
+        mine = self.state.load().resume_since if self.state is not None else None
+        key = (mine if mine is not None else float("-inf"), self.identity.id)
+        newer = [
+            member
+            for member in self.membership.known()
+            if member.alive
+            and member.report is not None
+            and member.report.can_head
+            and member.report.resume_since is not None
+            and (member.report.resume_since, member.id or "") > key
+        ]
+        return newer[0] if newer else None
 
 
 def _detail(response: httpx.Response) -> str:

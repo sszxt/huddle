@@ -166,13 +166,24 @@ class ManagedProcess:
             os.killpg(os.getpgid(process.pid), sig)
 
     async def _drain(self) -> None:
-        """Continuously copy child output into the ring buffer."""
+        """Continuously copy child output into the ring buffer.
+
+        This loop must outlive anything the child prints. If it stopped, nothing
+        would read the pipe again, and once the OS pipe buffer filled the child
+        would block on its next write: a hung cluster with no error anywhere.
+        """
         assert self._process is not None
         stream = self._process.stdout
         if stream is None:
             return
         while True:
-            line = await stream.readline()
+            try:
+                line = await stream.readline()
+            except ValueError:
+                # Longer than the reader's limit (llama.cpp at -lv 5 can print a
+                # whole prompt on one line). readline has already discarded it.
+                self._record(f"... a line too long to keep was dropped from {self.name} ...")
+                continue
             if not line:
                 break
             self._record(line.decode(errors="replace").rstrip("\n"))

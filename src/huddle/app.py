@@ -33,8 +33,11 @@ from huddle.coordinator.app import build_router as build_cluster_router
 from huddle.coordinator.downloads import DownloadService
 from huddle.coordinator.service import ClusterService
 from huddle.discovery import ROLE_COORDINATOR, ROLE_NODE, Advertiser, Identity, ZeroconfLan
+from huddle.headers import SecurityHeadersMiddleware
 from huddle.membership import Lan, Membership, NodeReport, Role
+from huddle.sameorigin import SameOriginMiddleware
 from huddle.state import StateStore
+from huddle.tasks import spawn
 from huddle.web import STATIC_DIR
 
 log = logging.getLogger("huddle")
@@ -110,11 +113,11 @@ def create_app(config: HuddleConfig, *, lan_factory: LanFactory | None = None) -
             # Advertise before starting any model: a peer that comes up while
             # we are still loading should still find us.
             await membership.start()
-        leases = asyncio.create_task(service.watch_leases())
+        leases = spawn(service.watch_leases(), name="lease expiry")
         # In the background, because loading a large model takes minutes and
         # the API — /health, /cluster, doctor — must answer meanwhile, which is
         # exactly when someone is looking.
-        startup = asyncio.create_task(cluster.boot())
+        startup = spawn(cluster.boot(), name="boot")
         try:
             yield
         finally:
@@ -133,6 +136,8 @@ def create_app(config: HuddleConfig, *, lan_factory: LanFactory | None = None) -
                 await accounts.close()
 
     app = FastAPI(title="Huddle", version=__version__, lifespan=lifespan)
+    app.add_middleware(SameOriginMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_exception_handler(ProxyError, proxy_error_response)
     app.state.service = service
     app.state.cluster = cluster

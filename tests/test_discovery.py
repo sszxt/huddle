@@ -214,3 +214,91 @@ async def test_discovery_gives_up_after_configured_attempts(
     monkeypatch.setattr(discovery, "_browse_once", never)
     assert await discovery.discover(DiscoveryConfig(attempts=3, timeout=0.01)) == []
     assert calls["n"] == 3
+
+
+# -- records from anything on the network ---------------------------------------------
+
+GOOD_RECORD = {
+    b"node": b"gamer",
+    b"connect": b"192.168.1.20",
+    b"agent_port": b"8000",
+    b"rpc_port": b"50052",
+    b"id": b"abc123",
+    b"cluster": b"default",
+    b"proto": b"1",
+    b"role": b"node",
+}
+
+
+def record(**changes: bytes | None) -> dict[bytes, bytes | None]:
+    properties: dict[bytes, bytes | None] = dict(GOOD_RECORD)
+    for key, value in changes.items():
+        if value is None:
+            properties.pop(key.encode(), None)
+        else:
+            properties[key.encode()] = value
+    return properties
+
+
+def test_a_well_formed_record_is_a_peer() -> None:
+    from huddle.discovery import peer_from_record
+
+    peer = peer_from_record("gamer-abc123._huddle._tcp.local.", record(), 8000, ["192.168.1.20"])
+    assert peer is not None
+    assert (peer.name, peer.host, peer.agent_port, peer.rpc_port) == (
+        "gamer",
+        "192.168.1.20",
+        8000,
+        50052,
+    )
+    assert peer.proto == 1
+    assert peer.seen_at == "192.168.1.20"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"node": None},
+        {"connect": None},
+        {"agent_port": b"http"},
+        {"agent_port": b"0"},
+        {"rpc_port": b"70000"},
+        {"rpc_port": b"-1"},
+        # Anything that would change what a URL or --rpc means.
+        {"connect": b"evil.example/x?"},
+        {"connect": b"user@10.0.0.1"},
+        {"connect": b"10.0.0.1:9999"},
+        {"connect": b"fe80::1"},
+        {"connect": b"has space"},
+    ],
+)
+def test_a_malformed_record_is_ignored_not_raised(changes: dict[str, bytes | None]) -> None:
+    """Anything on the LAN can answer for _huddle._tcp. A bad port used to raise
+    ValueError inside the resolve task; a bad address went straight into URLs."""
+    from huddle.discovery import peer_from_record
+
+    assert peer_from_record("x._huddle._tcp.local.", record(**changes), 8000, []) is None
+
+
+@pytest.mark.parametrize("host", ["gamer.local", "box-2.tail1234.ts.net", "100.64.0.7", "nas"])
+def test_host_names_and_ipv4_are_dialable(host: str) -> None:
+    from huddle.discovery import peer_from_record
+
+    peer = peer_from_record("x", record(connect=host.encode()), 8000, [])
+    assert peer is not None and peer.host == host
+
+
+def test_ports_fall_back_to_the_record_port_and_the_default() -> None:
+    """Records from before the TXT ports existed carry only the SRV port."""
+    from huddle.discovery import peer_from_record
+
+    peer = peer_from_record("x", record(agent_port=None, rpc_port=None), 8123, [])
+    assert peer is not None
+    assert (peer.agent_port, peer.rpc_port) == (8123, 50052)
+
+
+def test_a_non_numeric_protocol_is_unknown_not_fatal() -> None:
+    from huddle.discovery import peer_from_record
+
+    peer = peer_from_record("x", record(proto=b"two"), 8000, [])
+    assert peer is not None and peer.proto is None

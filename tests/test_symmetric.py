@@ -157,6 +157,16 @@ def sees(node: Node, other: Node) -> bool:
     return member is not None and member.alive
 
 
+def sees_serving(node: Node) -> bool:
+    """A head in this node's table that has finished loading.
+
+    A head reports ``starting`` while it loads, and this node answers 503
+    "still loading" until its next poll sees the load finish.
+    """
+    head = node.app.state.membership.head()
+    return head is not None and head.report is not None and not head.report.starting
+
+
 async def load(node: Node, model: str = "tiny.gguf", **extra: Any) -> dict[str, Any]:
     response = await node.http.post("/cluster/model", json={"model": model, **extra})
     assert response.status_code == 200, response.text
@@ -211,7 +221,7 @@ async def test_chat_from_the_other_node_still_streams(make_node: NodeFactory) ->
     async with make_node(hub, "alpha") as a, make_node(hub, "beta") as b:
         await until(lambda: sees(a, b) and sees(b, a))
         await load(a)
-        await until(lambda: b.app.state.membership.head() is not None, what="beta to see a head")
+        await until(lambda: sees_serving(b), what="beta to see a head that is serving")
 
         chunks: list[str] = []
         async with b.http.stream(

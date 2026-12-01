@@ -6,7 +6,9 @@ No model is loaded: none of this needs one.
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import stat
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
@@ -431,6 +433,37 @@ async def test_a_database_that_will_not_open_leaves_the_node_running(
         assert (await client.get("/api/auth/config")).json()["available"] is False
         assert (await sign_up(client, "admin@lan")).status_code == 503
         assert (await client.get("/health")).status_code == 200
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="POSIX file permissions")
+def test_the_database_and_its_wal_files_are_private(tmp_path: Path) -> None:
+    """Password hashes and chats live in the -wal file too, until a checkpoint."""
+    path = tmp_path / "huddle.db"
+    previous = os.umask(0o022)
+    try:
+        store = AccountStore(path)
+        store.open()
+        store.sign_up("Admin", "admin@lan", hash_password(PASSWORD))
+        modes = {
+            suffix: stat.S_IMODE(os.stat(f"{path}{suffix}").st_mode)
+            for suffix in ("", "-wal", "-shm")
+        }
+        store.close()
+    finally:
+        os.umask(previous)
+    assert modes == {"": 0o600, "-wal": 0o600, "-shm": 0o600}
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="POSIX file permissions")
+def test_a_database_left_readable_is_made_private_on_open(tmp_path: Path) -> None:
+    path = tmp_path / "huddle.db"
+    store = AccountStore(path)
+    store.open()
+    store.close()
+    path.chmod(0o644)
+    store.open()
+    store.close()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 def test_a_newer_schema_is_refused(tmp_path: Path) -> None:

@@ -6,7 +6,14 @@
 // still in flight, which would otherwise bring the chat back.
 
 import { sessionEnded } from "./session.js";
-import { clearLocalChats, emit, localChats, state, usePersistence } from "./store.js";
+import {
+  clearLocalChats,
+  emit,
+  localChats,
+  settleLoadedChats,
+  state,
+  usePersistence,
+} from "./store.js";
 import { api, confirmDialog, errorDetail, toast } from "./ui.js";
 
 const SAVE_DELAY_MS = 400;
@@ -19,11 +26,15 @@ let warned = false;
 export async function loadServerHistory() {
   usePersistence({ save: queueSave, remove: removeChat });
   window.addEventListener("pagehide", flushPending);
+  // Not this browser's own chats, even if the account's cannot be fetched:
+  // on a shared PC they may be someone else's, and any edit would save them
+  // into this account.
+  state.chats = [];
   try {
     const response = await api("/api/chats");
     if (response.status === 401) return sessionEnded();
     if (!response.ok) throw new Error(await errorDetail(response));
-    state.chats = await response.json();
+    state.chats = settleLoadedChats(await response.json());
   } catch (error) {
     toast(`Could not load your chats: ${error.message}`, "error", 0);
   }
@@ -133,7 +144,13 @@ export async function offerImport() {
     const { imported } = await response.json();
     clearLocalChats();
     const listed = await api("/api/chats");
-    if (listed.ok) state.chats = await listed.json();
+    if (listed.ok) {
+      state.chats = settleLoadedChats(await listed.json());
+      // The open chat is now a different object in that list; without this,
+      // its next message would add it to the list a second time.
+      const open = state.current && state.chats.find((c) => c.id === state.current.id);
+      if (open) state.current = open;
+    }
     emit("chats");
     toast(`Imported ${imported} chat${imported === 1 ? "" : "s"}.`, "success");
   } catch (error) {

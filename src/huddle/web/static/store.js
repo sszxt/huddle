@@ -51,7 +51,9 @@ export const state = {
   route: { name: "home" },
   temporary: false,
   prompt: "",
-  generating: null,
+  // Replies streaming right now, by chat id: { messageId, controller }. One
+  // per chat, so a reply in one chat keeps its Stop button while another runs.
+  generating: new Map(),
   showSidebar: isMobile() ? false : read(SIDEBAR_KEY, true),
   chatsOpen: true,
   showControls: false,
@@ -115,6 +117,8 @@ export function touchChat(chat) {
 }
 
 export function deleteChat(id) {
+  // A reply still streaming into it would save the chat again when it ends.
+  state.generating.get(id)?.controller.abort();
   state.chats = state.chats.filter((chat) => chat.id !== id);
   persistence.remove(id);
   emit("chats");
@@ -157,3 +161,41 @@ export function timeRange(timestamp) {
 
 /** A model file name as the UI shows it. */
 export const displayName = (file) => (file ? file.replace(/\.gguf$/i, "") : "");
+
+const SAFE_ID = /^[A-Za-z0-9_-]{1,100}$/;
+
+/**
+ * Make chats read from storage or the server safe to show and continue.
+ *
+ * - A reply that was still streaming when the page closed is saved with
+ *   `done: false`, and would show as a loading skeleton forever with no way to
+ *   retry it. Nothing is streaming at load, so every such reply was cut off.
+ * - Message ids go into HTML attributes and selectors unescaped; one that is
+ *   not a plain id (hand-edited, imported) is replaced.
+ * - Params are numbers, or null for the model's default.
+ */
+export function settleLoadedChats(loaded) {
+  if (!Array.isArray(loaded)) return [];
+  const chats = loaded.filter((chat) => chat && typeof chat === "object" && typeof chat.id === "string");
+  for (const chat of chats) {
+    if (!Array.isArray(chat.messages)) chat.messages = [];
+    for (const message of chat.messages) {
+      if (typeof message.id !== "string" || !SAFE_ID.test(message.id)) message.id = newId();
+      if (message.role === "assistant" && message.done === false) {
+        message.done = true;
+        message.error ??= "Interrupted: the page was closed before this reply finished.";
+      }
+    }
+    if (chat.params && typeof chat.params === "object") {
+      for (const [key, value] of Object.entries(chat.params)) {
+        if (value === null) continue;
+        const number = Number(value);
+        if (Number.isFinite(number)) chat.params[key] = number;
+        else delete chat.params[key];
+      }
+    }
+  }
+  return chats;
+}
+
+state.chats = settleLoadedChats(state.chats);

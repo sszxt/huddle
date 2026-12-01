@@ -141,6 +141,24 @@ def build_router(
                 code="model_loading",
                 retry_after=RETRY_AFTER_SECONDS * 2,
             )
+        if cluster is not None:
+            # This node is the head, or about to be: the model is coming, so
+            # say when to try again rather than telling the caller to load one.
+            status = cluster.status()
+            if status.starting:
+                raise ProxyError(
+                    503,
+                    f"{status.requested_model or 'the model'} is still loading on this node",
+                    code="model_loading",
+                    retry_after=RETRY_AFTER_SECONDS * 2,
+                )
+            if status.degraded:
+                raise ProxyError(
+                    503,
+                    "the cluster is restarting its model server; try again shortly",
+                    code="cluster_recovering",
+                    retry_after=RETRY_AFTER_SECONDS,
+                )
         raise ProxyError(
             503,
             "the backend is not running: no model is loaded; pick one in the web UI "
@@ -252,9 +270,11 @@ def build_router(
         base, headers = target(request)
 
         try:
-            payload: dict[str, Any] = await request.json()
+            payload: Any = await request.json()
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="invalid JSON body") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="the request body must be a JSON object")
 
         url = f"{base}{path}"
         if not payload.get("stream"):

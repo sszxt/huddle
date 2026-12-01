@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import socket
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -23,6 +23,10 @@ DEFAULT_RPC_PORT = 50052
 DEFAULT_AGENT_PORT = 8081
 DEFAULT_BACKEND_PORT = 8080
 DEFAULT_API_PORT = 8000
+
+# A TCP port something can bind. Out of range used to surface only at bind
+# time, as an OverflowError from deep inside uvicorn or llama.cpp.
+Port = Annotated[int, Field(ge=1, le=65535)]
 
 
 class Model(BaseModel):
@@ -57,7 +61,7 @@ class NodeConfig(Model):
 
     name: str = Field(default_factory=socket.gethostname)
     agent_host: str = "127.0.0.1"
-    agent_port: int = DEFAULT_AGENT_PORT
+    agent_port: Port = DEFAULT_AGENT_PORT
     # Peers tell nodes apart by a random id kept in the state directory, not by
     # name. Set it only for machines cloned from one disk image after first run.
     id: str | None = None
@@ -110,9 +114,11 @@ class BackendConfig(Model):
     """How the head ``llama-server`` process is launched."""
 
     host: str = "127.0.0.1"
-    port: int = DEFAULT_BACKEND_PORT
-    ctx_size: int = 4096
-    parallel: int = 1
+    port: Port = DEFAULT_BACKEND_PORT
+    # At least 1: the planner sizes the KV cache from this, so 0 (llama.cpp's
+    # "use the model's own") would be planned as no cache at all.
+    ctx_size: int = Field(default=4096, ge=1)
+    parallel: int = Field(default=1, ge=1)
     # Accepts an exact layer count, "auto", or "all" (llama.cpp upstream syntax).
     n_gpu_layers: int | str = "all"
     api_key: str | None = None
@@ -136,7 +142,7 @@ class RpcConfig(Model):
     """
 
     bind: str = "0.0.0.0"
-    port: int = DEFAULT_RPC_PORT
+    port: Port = DEFAULT_RPC_PORT
     cache: bool = True
     devices: list[str] = Field(default_factory=list)
     threads: int | None = None
@@ -239,8 +245,8 @@ class PeerConfig(Model):
 
     name: str
     host: str
-    agent_port: int = DEFAULT_AGENT_PORT
-    rpc_port: int = DEFAULT_RPC_PORT
+    agent_port: Port = DEFAULT_AGENT_PORT
+    rpc_port: Port = DEFAULT_RPC_PORT
     # The node's own identity, once known. Configured peers usually leave it
     # out; it is learned from the peer when first asked.
     id: str | None = None
@@ -260,7 +266,7 @@ class ApiConfig(Model):
     """
 
     host: str = "0.0.0.0"
-    port: int = DEFAULT_API_PORT
+    port: Port = DEFAULT_API_PORT
     api_key: str | None = None
 
 
@@ -311,16 +317,42 @@ class HuddleConfig(Model):
             raise ValueError(f"duplicate peer names: {', '.join(sorted(duplicates))}")
         return self
 
+    @model_validator(mode="after")
+    def _check_ports_distinct(self) -> HuddleConfig:
+        # `huddle serve` binds the API, its llama-server and its worker at
+        # once; `huddle agent` binds the agent port and the worker. A clash
+        # otherwise shows up as one of them failing to bind, minutes into a
+        # model load.
+        serve = {
+            "api.port": self.api.port,
+            "backend.port": self.backend.port,
+            "rpc.port": self.rpc.port,
+        }
+        agent = {"node.agent_port": self.node.agent_port, "rpc.port": self.rpc.port}
+        for group in (serve, agent):
+            by_port: dict[int, list[str]] = {}
+            for name, port in group.items():
+                by_port.setdefault(port, []).append(name)
+            for port, names in by_port.items():
+                if len(names) > 1:
+                    raise ValueError(f"{' and '.join(names)} are both {port}; each needs its own")
+        return self
+
     @classmethod
     def load(cls, path: str | Path | None) -> HuddleConfig:
         """Load config from a YAML file, applying environment overrides.
 
         With no file, every default applies: that is a valid node.
         """
-        raw: dict[str, Any] = {}
+        raw: Any = {}
         if path is not None:
             with Path(path).open() as handle:
                 raw = yaml.safe_load(handle) or {}
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"{path} must be a mapping of sections (node:, models:, ...), "
+                f"not a {type(raw).__name__}"
+            )
         return cls.model_validate(_apply_env_overrides(raw))
 
 
@@ -360,5 +392,10 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
         value = os.environ.get(env_name)
         if value is None:
             continue
-        merged.setdefault(section, {})[key] = value
+        if merged.get(section) is None:
+            # Missing, or present with every key commented out (YAML null).
+            merged[section] = {}
+        if isinstance(merged[section], dict):
+            merged[section][key] = value
+        # Anything else is a malformed section; validation reports it.
     return merged

@@ -30,18 +30,24 @@ model and starts it, borrowing the other PCs' GPUs when it needs them.
 The installer asks for your password once (sudo) and:
 
 - installs Huddle with [uv](https://docs.astral.sh/uv/), which brings its own
-  Python;
+  Python, at the exact dependency versions CI tested (`constraints.txt`);
 - downloads llama.cpp's official prebuilt Vulkan release at the pinned build
   and checks its checksum — nothing is compiled; only the Vulkan runtime and
   your GPU driver are needed;
 - starts Huddle as a systemd service, so it is back after every reboot;
 - opens Huddle's two ports (8000, 50052) to the local subnet only, if `ufw`
-  or `firewalld` is filtering.
+  or `firewalld` is filtering. With no firewall active it says so with a
+  warning: the ports are then open on every network the PC joins.
 
-Re-run the same command to upgrade. `huddle uninstall` removes the service,
-firewall rules and llama.cpp (`--purge` also deletes downloaded models).
-Pass options through with `sh -s --`, e.g. `| sh -s -- --cluster lab` to keep
-this group of PCs separate from others on the same network.
+Re-run the same command to upgrade, on every PC: they must all run the same
+llama.cpp build, which comes with Huddle. `huddle uninstall` removes the
+service, firewall rules and llama.cpp (`--purge` also deletes downloaded
+models, accounts and chat history). Pass options through with `sh -s --`,
+e.g. `| sh -s -- --cluster lab` to keep this group of PCs separate from others
+on the same network.
+
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) covers configuration, backups,
+upgrades, monitoring, TLS and troubleshooting.
 
 ### How the PCs work together
 
@@ -56,15 +62,25 @@ last ran with.
 
 ## Status
 
-Two-node cluster, both nodes running Ubuntu (two RTX 5070s): a 32B Q4_K_M
-model that fits on neither GPU alone serves fully offloaded and split across
-both. Previously benchmarked at 27.7 tok/s generation at full 64/64 layer
-offload; the head node has since had its OS reinstalled, and `huddle doctor`
-confirms the rebuilt cluster is back up and placing layers correctly
-(63/64 offloaded at last check, the remainder depending on free VRAM at
-load time). The two nodes were originally different distros (Arch and
-Ubuntu); after the reinstall both run Ubuntu, so that cross-distro case is
-no longer exercised here.
+**On real hardware (history, autumn 2026):** a two-node cluster of two
+RTX 5070s served a 32B Q4_K_M model that fits on neither GPU alone, fully
+offloaded (64/64 layers) and split across both, at 27.7 tok/s generation.
+Placement, supervision after a lost worker, peer rejoin and `huddle doctor`
+were all exercised there. Those machines are no longer available, so
+**nothing has run on GPUs since 2026-11-09**: everything since, including the
+hardening described in
+[PRODUCTION_READINESS_REPORT.md](PRODUCTION_READINESS_REPORT.md), is verified
+against fake llama.cpp binaries, in a headless browser and in CI, and is
+unverified on hardware.
+
+| What | Where it was checked |
+|---|---|
+| Layer placement, multi-node split, worker-loss recovery, rejoin, doctor | real two-node cluster (dated, above) |
+| Prebuilt llama.cpp release (devices, placement, speed match the source build) | real head node (dated) |
+| Pinned llama.cpp checksums | against GitHub's published digests (`scripts/check-pin.py`; a CI step) |
+| Everything in the control plane, API, accounts, setup and installer | 610 tests against fakes, 90% line coverage (CI runs them on every push) |
+| Web UI | headless Chrome against the fakes (`scripts/ui-smoke/`; a CI job) |
+| A two-PC install from the one-line installer | **not yet** |
 
 - **v0** — single node behind an OpenAI-compatible API
 - **v1** — multi-node layer split, supervision and restart, model switching,
@@ -136,6 +152,9 @@ huddle setup       # re-run the install steps (what install.sh ends with)
 Configuration is optional. Settings go in `~/.config/huddle/huddle.yaml`
 (`huddle.example.yaml` lists every key); a `huddle.yaml` in the working
 directory or `$HUDDLE_CONFIG` takes precedence, which is how a checkout runs.
+The service also loads `~/.config/huddle/huddle.env` if it exists:
+`.env.example` lists the variables Huddle reads, such as `HF_TOKEN` for gated
+model downloads.
 
 ## Development
 
@@ -144,6 +163,10 @@ uv sync
 uv run huddle serve                  # from a checkout, with ./huddle.yaml or no config
 uv run pytest && uv run ruff check && uv run mypy
 ```
+
+After changing dependencies, regenerate the installer's pins with
+`uv export --locked --no-dev --no-hashes --no-emit-project --format requirements.txt -o constraints.txt`
+(CI fails if it is stale).
 
 `HUDDLE_SOURCE=path/to/checkout sh install.sh` installs a working tree instead
 of the GitHub release. `scripts/bootstrap-node.sh` builds llama.cpp from source
@@ -180,9 +203,58 @@ PC" by its connection address; behind a reverse proxy on the same PC every
 request looks local, so there the first account is open to whoever gets there
 first — create it before exposing the page.
 
+What Huddle does to narrow that trust:
+
+- **No cross-site writes.** Any web page a LAN user opens could otherwise
+  POST to `http://<pc>:8000/cluster/stop`. Writes that a browser marks as
+  coming from another origin are refused on every route; the other nodes, the
+  CLI and OpenAI clients send no such header and are unaffected. This does not
+  stop DNS rebinding, which would need authentication on the control routes.
+- **A Content-Security-Policy on the web UI**: scripts only from the node, no
+  framing, and model output cannot load remote images (which could carry a
+  conversation to another server).
+- **Private files**: the accounts database (and its WAL files) and the config
+  file `huddle setup` writes are readable by their owner only.
+- **The firewall step refuses to open ports** to a VPN tunnel address or a
+  public network, and says so when there is no firewall at all.
+
 ## Tests
 
-The test suite runs against fake llama.cpp binaries in `tests/fakes/`, which
-record the command lines Huddle builds and reproduce llama.cpp's layer placement.
+```sh
+uv run pytest                    # everything, against the fakes (a few minutes)
+uv run pytest tests/test_races.py tests/test_membership.py   # a slice
+uv run pytest --cov=huddle       # with coverage
+
+# The web UI in headless Chrome (Node 22+): serve it against the fakes in one
+# terminal, then run the check in another. Each run needs a fresh server.
+sh scripts/ui-smoke/serve-fake.sh
+node scripts/ui-smoke/check.mjs "$(command -v google-chrome)"
+```
+
+There is no GPU anywhere in the test suite. Fake llama.cpp binaries in
+`tests/fakes/` accept the real flag surface, record the command line Huddle
+builds, reproduce llama.cpp's layer placement and out-of-memory output, and
+stream a fixed reply. On top of them:
+
+- **Contracts**: exact argv for llama-server and rpc-server, golden files
+  captured from the real cluster (device lists, placement, OOM, aborts).
+- **Properties**: the planner checked over thousands of generated clusters
+  (Hypothesis); the GGUF reader fuzzed with hostile headers.
+- **Clusters in one process**: two nodes on an in-memory LAN for discovery,
+  leases and handover; a real second agent over HTTP for worker start, loss
+  and recovery.
+- **Races and failures**: a stop during a load, requests during a load, a
+  worker silent past its lease, an address reused by another node, hostile
+  mDNS records, a log line too long to read, a missing binary.
+- **The edges people touch**: every CLI command, `huddle setup` (commands
+  recorded, not run), the installer script run against stand-ins for uv and
+  huddle, the config file and `.env.example`.
+- **The web UI**: every request the page makes is checked against the
+  server's routes, and `scripts/ui-smoke/` drives it in headless Chrome
+  (sign-up, a streamed chat, dialogs, deletes, the Content-Security-Policy).
+
+CI also checks formatting, strict types, shell scripts, that `constraints.txt`
+matches `uv.lock`, and that the pinned llama.cpp checksums match the release.
+
 A green run shows the code does what it was told; only a real cluster shows it
 works.
