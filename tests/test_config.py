@@ -160,3 +160,62 @@ def test_an_empty_section_means_its_defaults(tmp_path: Path) -> None:
     path = tmp_path / "huddle.yaml"
     path.write_text("binaries:\n  # llama_server: /somewhere\nmodels:\n")
     assert HuddleConfig.load(path).models.dir == HuddleConfig.load(None).models.dir
+
+
+def test_an_empty_section_still_takes_its_environment_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`models:` with every key commented out is YAML null; with HUDDLE_MODEL
+    set, the override was written into None and crashed with a TypeError."""
+    path = tmp_path / "huddle.yaml"
+    path.write_text("models:\n  # default: qwen.gguf\napi:\n")
+    monkeypatch.setenv("HUDDLE_MODEL", "qwen.gguf")
+    monkeypatch.setenv("HUDDLE_API_PORT", "9000")
+    config = HuddleConfig.load(path)
+    assert config.models.default == "qwen.gguf"
+    assert config.api.port == 9000
+
+
+@pytest.mark.parametrize("text", ["- just\n- a list\n", "a string\n", "42\n"])
+def test_a_file_that_is_not_a_mapping_says_so(tmp_path: Path, text: str) -> None:
+    path = tmp_path / "huddle.yaml"
+    path.write_text(text)
+    with pytest.raises(ValueError, match="must be a mapping of sections"):
+        HuddleConfig.load(path)
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        {"api": {"port": 0}},
+        {"api": {"port": 65536}},
+        {"rpc": {"port": -1}},
+        {"backend": {"port": 70000}},
+        {"node": {"agent_port": 0}},
+        {"peers": [{"name": "p", "host": "h", "rpc_port": 100000}]},
+    ],
+)
+def test_ports_out_of_range_are_refused_at_load(section: dict[str, Any]) -> None:
+    """Out of range used to fail only at bind time, minutes into a model load."""
+    with pytest.raises(ValidationError, match=r"(less|greater) than or equal"):
+        HuddleConfig.model_validate(section)
+
+
+@pytest.mark.parametrize(
+    ("section", "clash"),
+    [
+        ({"api": {"port": 8080}}, "api.port and backend.port"),
+        ({"rpc": {"port": 8000}}, "api.port and rpc.port"),
+        ({"node": {"agent_port": 50052}}, "node.agent_port and rpc.port"),
+    ],
+)
+def test_ports_that_clash_are_refused(section: dict[str, Any], clash: str) -> None:
+    with pytest.raises(ValidationError, match=clash):
+        HuddleConfig.model_validate(section)
+
+
+@pytest.mark.parametrize("section", [{"ctx_size": 0}, {"ctx_size": -4096}, {"parallel": 0}])
+def test_context_and_slots_must_be_positive(section: dict[str, Any]) -> None:
+    """A context of 0 would be planned as no KV cache at all."""
+    with pytest.raises(ValidationError):
+        HuddleConfig.model_validate({"backend": section})
