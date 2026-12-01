@@ -9,6 +9,8 @@ build/
 .mypy_cache/
 .ruff_cache/
 .hypothesis/
+.coverage
+htmlcov/
 
 # never commit: large or machine-specific
 *.gguf
