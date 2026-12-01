@@ -30,7 +30,7 @@ jobs:
       - name: Shell scripts
         run: |
           sh -n install.sh
-          shellcheck --severity=warning install.sh scripts/*.sh
+          shellcheck --severity=warning install.sh scripts/*.sh scripts/ui-smoke/*.sh
 
       # The installer installs at these versions; a stale file installs old ones.
       - name: constraints.txt matches uv.lock
@@ -56,3 +56,30 @@ jobs:
       - name: Coverage summary
         run: uv run coverage report --format=markdown --skip-covered >> "$GITHUB_STEP_SUMMARY"
 
+  ui:
+    # The web UI in a real browser, against the fake binaries: it renders under
+    # the Content-Security-Policy, sign-up and a streamed chat work end to end,
+    # dialogs respect the keyboard, and deletes stick. scripts/ui-smoke/ runs
+    # the same check locally.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+      # The check needs Node 22+ for its built-in WebSocket client.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: uv sync --locked
+      - name: Drive the web UI in headless Chrome
+        env:
+          # Ubuntu's runners restrict the user namespaces Chrome's sandbox uses.
+          UI_SMOKE_NO_SANDBOX: "1"
+        run: |
+          sh scripts/ui-smoke/serve-fake.sh 8765 > "$RUNNER_TEMP/serve.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            curl -fs http://127.0.0.1:8765/health | grep -q '"status":"ok"' && break
+            sleep 1
+          done
+          node scripts/ui-smoke/check.mjs "$(command -v google-chrome)" http://127.0.0.1:8765 \
+            || { cat "$RUNNER_TEMP/serve.log"; exit 1; }
