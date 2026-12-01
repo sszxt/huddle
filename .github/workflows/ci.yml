@@ -26,6 +26,28 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy
 
+      # install.sh is piped into sh on every PC; shellcheck ships on the runner.
+      - name: Shell scripts
+        run: |
+          sh -n install.sh
+          shellcheck --severity=warning install.sh scripts/*.sh
+
+      # The installer installs at these versions; a stale file installs old ones.
+      - name: constraints.txt matches uv.lock
+        run: |
+          uv export --locked --no-dev --no-hashes --no-emit-project --format requirements.txt -o constraints.txt
+          git diff --exit-code constraints.txt
+
+      # Every pinned checksum is one `huddle setup` demands of a download. GitHub
+      # publishes each asset's sha256, so this needs no download.
+      - name: llama.cpp pin matches the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release="$(sed -n 's/^LLAMACPP_RELEASE=//p' src/huddle/llamacpp.pin)"
+          gh api "repos/ggml-org/llama.cpp/releases/tags/$release" > "$RUNNER_TEMP/release.json"
+          uv run python scripts/check-pin.py "$RUNNER_TEMP/release.json"
+
       # Everything here runs against the fake llama.cpp binaries in tests/fakes;
       # a green run says the code does what it was told, not that a cluster works.
       - run: uv run pytest -q --cov=huddle
@@ -33,3 +55,4 @@ jobs:
       # Which lines the fakes never reach, on the run's summary page.
       - name: Coverage summary
         run: uv run coverage report --format=markdown --skip-covered >> "$GITHUB_STEP_SUMMARY"
+
