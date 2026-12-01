@@ -26,6 +26,13 @@ ConfigOption = Annotated[
 ]
 DEFAULT_CONFIG: Path | None = None
 
+# How long a stopping server waits for open connections before cutting them.
+# A streamed reply can run for minutes, and uvicorn's default is to wait for
+# it forever: systemd would then SIGKILL the service after TimeoutStopSec (90 s)
+# and the shutdown that stops llama-server and releases borrowed workers would
+# never run. Ten seconds lets short replies finish and leaves time for that.
+GRACEFUL_SHUTDOWN_SECONDS = 10
+
 
 def _load(path: Path | None) -> HuddleConfig:
     found = find_config_file(path)
@@ -173,6 +180,7 @@ def serve(
         host=settings.api.host,
         port=settings.api.port,
         log_level="info",
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS,
     )
 
 
@@ -191,6 +199,7 @@ def agent(config: ConfigOption = DEFAULT_CONFIG) -> None:
         host=settings.node.agent_host,
         port=settings.node.agent_port,
         log_level="info",
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS,
     )
 
 
@@ -205,9 +214,11 @@ def show_model(
     """Inspect a GGUF model's metadata without loading it."""
     from huddle.gguf import GGUFError, read_gguf
 
-    target = path
-    if target is None:
-        target = _load(config).models.resolve()
+    try:
+        target = path if path is not None else _load(config).models.resolve()
+    except ValueError as exc:
+        typer.secho(f"{exc}: pass a .gguf path", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1) from exc
 
     try:
         info = read_gguf(target)
