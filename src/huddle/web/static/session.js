@@ -158,11 +158,17 @@ export function renderUnavailablePage() {
 
 export async function signOut() {
   try {
-    await api("/api/auth/signout", { method: "POST" });
-  } finally {
-    location.hash = "#/";
-    location.reload();
+    const response = await api("/api/auth/signout", { method: "POST" });
+    // 401: already signed out, which is what was asked for.
+    if (!response.ok && response.status !== 401) throw new Error(await errorDetail(response));
+  } catch (error) {
+    // Reloading anyway would look like a sign-out while the session still
+    // works, which on a shared PC is the opposite of what was asked.
+    toast(`Could not sign out: ${error.message}`, "error");
+    return;
   }
+  location.hash = "#/";
+  location.reload();
 }
 
 let ending = false;

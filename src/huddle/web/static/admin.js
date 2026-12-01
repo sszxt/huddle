@@ -79,8 +79,8 @@ function usersHtml() {
         `<td class="ad-muted">${escapeHtml(fromNow(u.last_active_at))}</td>` +
         `<td class="ad-muted">${escapeHtml(longDate(u.created_at))}</td>` +
         `<td><div class="ad-actions">` +
-        `<button type="button" class="ad-icon-button" data-action="edit-user" data-id="${u.id}" data-tooltip="Edit User">${icon("pencil", "size-4")}</button>` +
-        `<button type="button" class="ad-icon-button" data-action="delete-user" data-id="${u.id}" data-tooltip="Delete User">${icon("garbageBin", "size-4")}</button>` +
+        `<button type="button" class="ad-icon-button" data-action="edit-user" data-id="${u.id}" data-tooltip="Edit User" aria-label="Edit ${escapeHtml(u.name)}">${icon("pencil", "size-4")}</button>` +
+        `<button type="button" class="ad-icon-button" data-action="delete-user" data-id="${u.id}" data-tooltip="Delete User" aria-label="Delete ${escapeHtml(u.name)}">${icon("garbageBin", "size-4")}</button>` +
         `</div></td></tr>`
       );
     })
@@ -91,7 +91,7 @@ function usersHtml() {
     `<span class="ws-count">${users.length}</span></div>` +
     `<div class="ad-tools"><div class="ad-search">${icon("search", "size-4")}` +
     `<input class="ad-search-input" placeholder="Search" value="${escapeHtml(query)}"></div>` +
-    `<button type="button" class="ad-add" data-action="add-user" data-tooltip="Add User">${icon("plus", "size-4", 2)}</button></div></div>` +
+    `<button type="button" class="ad-add" data-action="add-user" data-tooltip="Add User" aria-label="Add user">${icon("plus", "size-4", 2)}</button></div></div>` +
     (pending
       ? `<div class="ad-banner">${pending} account${pending === 1 ? " is" : "s are"} waiting for approval. ` +
         `Set the role to User to let ${pending === 1 ? "it" : "them"} in.</div>`
@@ -252,6 +252,20 @@ async function deleteUser(id) {
 async function changeRole(select) {
   const user = users.find((u) => u.id === select.dataset.id);
   if (!user) return;
+  // Arrowing through a closed select fires a change per step on some
+  // browsers. Passing over Pending would sign the user out everywhere, so
+  // that one step asks first.
+  if (select.value === "pending" && user.role !== "pending") {
+    const ok = await confirmDialog({
+      title: "Set to Pending?",
+      html: `<span class="font-semibold">${escapeHtml(user.name)}</span> will be signed out and cannot chat until approved again.`,
+      confirmLabel: "Set to Pending",
+    });
+    if (!ok) {
+      select.value = user.role;
+      return;
+    }
+  }
   try {
     const updated = await send(`/api/users/${encodeURIComponent(user.id)}`, "PATCH", { role: select.value });
     Object.assign(user, updated);

@@ -93,18 +93,22 @@ export function confirmDialog({
     const inputHtml = input
       ? `<input class="dialog-input" type="${inputType}" placeholder="${escapeHtml(inputPlaceholder)}" autocomplete="off">`
       : "";
+    const titleId = `dialog-title-${Date.now()}`;
     overlay.innerHTML =
-      `<div class="dialog-panel fly-in" role="dialog" aria-modal="true"><div class="dialog-body">` +
-      `<div class="dialog-title">${escapeHtml(title)}</div>` +
+      `<div class="dialog-panel fly-in" role="dialog" aria-modal="true" aria-labelledby="${titleId}"><div class="dialog-body">` +
+      `<div class="dialog-title" id="${titleId}">${escapeHtml(title)}</div>` +
       `<div class="dialog-message">${html ?? escapeHtml(message)}${inputHtml}</div>` +
       `<div class="dialog-actions">` +
       `<button type="button" class="dialog-cancel">${escapeHtml(cancelLabel)}</button>` +
       `<button type="button" class="dialog-confirm">${escapeHtml(confirmLabel)}</button>` +
       `</div></div></div>`;
     const inputEl = overlay.querySelector(".dialog-input");
+    const cancelButton = overlay.querySelector(".dialog-cancel");
+    const returnFocus = document.activeElement;
     const close = (value) => {
       overlay.remove();
       document.removeEventListener("keydown", onKey, true);
+      returnFocus?.focus?.();
       resolve(value);
     };
     const confirm = () => close(input ? inputEl.value : true);
@@ -112,14 +116,34 @@ export function confirmDialog({
     const onKey = (event) => {
       if (event.key === "Escape") cancel();
       if (event.key === "Enter") {
+        // Enter on Cancel is Cancel. It used to confirm wherever focus was, so
+        // a keyboard user tabbing to Cancel deleted the chat (or the user)
+        // they meant to keep.
+        if (event.target === cancelButton) return;
         event.preventDefault();
         confirm();
+      }
+      if (event.key === "Tab") {
+        // Keep focus inside the dialog while it is open.
+        const focusable = [...overlay.querySelectorAll("input, button")];
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        } else if (!overlay.contains(document.activeElement)) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
     overlay.addEventListener("mousedown", (event) => {
       if (event.target === overlay) cancel();
     });
-    overlay.querySelector(".dialog-cancel").addEventListener("click", cancel);
+    cancelButton.addEventListener("click", cancel);
     overlay.querySelector(".dialog-confirm").addEventListener("click", confirm);
     document.addEventListener("keydown", onKey, true);
     document.body.append(overlay);

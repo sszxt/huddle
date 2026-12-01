@@ -245,16 +245,23 @@ async function showRepoFiles(repoId) {
 
 async function startDownload(repoId, filename) {
   downloadError = null;
-  const response = await api("/cluster/models/download", {
-    method: "POST",
-    json: { repo_id: repoId, filename },
-  });
-  if (!response.ok) {
-    downloadError = await errorDetail(response);
+  try {
+    const response = await api("/cluster/models/download", {
+      method: "POST",
+      json: { repo_id: repoId, filename },
+    });
+    if (!response.ok) {
+      downloadError = await errorDetail(response);
+      rerenderIfShown();
+      return;
+    }
+    download = await response.json();
+  } catch (error) {
+    // A network failure: say so, rather than leave the button on "Starting…".
+    downloadError = error.message || "Could not reach this PC";
     rerenderIfShown();
     return;
   }
-  download = await response.json();
   rerenderIfShown();
   pollDownload();
 }

@@ -90,7 +90,7 @@ let autoScroll = true;
 const renderQueued = new Set();
 
 const currentParams = () => state.current?.params ?? draftParams;
-const isGenerating = (chat) => Boolean(chat && state.generating?.chatId === chat.id);
+const isGenerating = (chat) => Boolean(chat && state.generating.has(chat.id));
 
 // --- Formatting helpers ---
 
@@ -292,7 +292,10 @@ function errorHtml(error) {
 
 function responseBodyHtml(message) {
   let html = "";
-  if (message.content === "" && !message.error) html = skeletonHtml();
+  // Only while it streams: a finished reply with nothing in it (stopped before
+  // the first token) used to show a loading skeleton forever.
+  if (message.content === "" && !message.error && !message.done) html = skeletonHtml();
+  else if (message.content === "" && !message.error) html = `<div class="msg-empty">No reply.</div>`;
   // ContentRenderer's plain block wrapper, so the spacers between blocks collapse.
   else if (message.content) html = `<div>${renderMarkdown(message.content)}</div>`;
   if (message.error) html += errorHtml(message.error);
@@ -599,7 +602,7 @@ async function readStream(response, chat, message, signal) {
 
 async function generate(chat, message) {
   const controller = new AbortController();
-  state.generating = { chatId: chat.id, messageId: message.id, controller };
+  state.generating.set(chat.id, { messageId: message.id, controller });
   updateSendButton();
   const params = chat.params ?? {};
   const body = { model: message.model, stream: true, messages: buildMessages(chat, message) };
@@ -623,8 +626,9 @@ async function generate(chat, message) {
     if (error.name !== "AbortError") message.error = error.message || "Network error";
   } finally {
     message.done = true;
-    if (state.generating?.messageId === message.id) state.generating = null;
-    touchChat(chat);
+    if (state.generating.get(chat.id)?.messageId === message.id) state.generating.delete(chat.id);
+    // Not if it was deleted while this streamed: touchChat would add it back.
+    if (state.chats.includes(chat)) touchChat(chat);
     rerenderMessage(chat, message.id);
     if (state.current === chat) updateSendButton();
     if (autoScroll) scrollToBottom();
@@ -732,7 +736,7 @@ function onClick(event) {
   const message = chat?.messages.find((m) => m.id === target.dataset.id);
 
   if (action === "stop") {
-    state.generating?.controller.abort();
+    state.generating.get(chat?.id)?.controller.abort();
   } else if (action === "scroll-bottom") {
     autoScroll = true;
     scrollToBottom();

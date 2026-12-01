@@ -1889,12 +1889,15 @@ input[type="checkbox"]:checked {
   color: #fff;
 }
 
+/* Hidden until hovered, but never visibility:hidden, which also takes the
+   buttons out of the tab order: keyboard users could not Edit or Copy. */
 .msg-action.hover-only {
-  visibility: hidden;
+  opacity: 0;
 }
 
-.message:hover .msg-action.hover-only {
-  visibility: visible;
+.message:hover .msg-action.hover-only,
+.message:focus-within .msg-action.hover-only {
+  opacity: 1;
 }
 
 /* Skeleton.svelte (size "md") */
@@ -4912,4 +4915,22 @@ input[type="checkbox"]:checked {
   .auth-form {
     padding: 0 24px;
   }
+}
+
+/* A finished reply with no text (stopped before the first token). */
+.msg-empty {
+  color: #9ca3af;
+  font-style: italic;
+}
+
+/* Keyboard focus must show somewhere. Several controls above remove their
+   outline, which left a keyboard user with no idea where they were. Only
+   :focus-visible, so mouse clicks look as they did. */
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+[role="button"]:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid #60a5fa !important;
+  outline-offset: 2px;
 }
