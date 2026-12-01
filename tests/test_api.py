@@ -67,6 +67,17 @@ async def test_invalid_json_rejected(client: httpx.AsyncClient) -> None:
     assert response.status_code == 400
 
 
+@pytest.mark.parametrize("body", [b"[]", b'"hello"', b"42", b"null"])
+async def test_json_that_is_not_an_object_is_a_400_not_a_crash(
+    client: httpx.AsyncClient, body: bytes
+) -> None:
+    response = await client.post(
+        "/v1/chat/completions", content=body, headers={"content-type": "application/json"}
+    )
+    assert response.status_code == 400
+    assert "JSON object" in response.json()["detail"]
+
+
 async def test_requires_api_key_when_configured(huddle_config: HuddleConfig) -> None:
     huddle_config.api.api_key = "s3cret"
     app = create_app(huddle_config)

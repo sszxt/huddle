@@ -252,9 +252,11 @@ def build_router(
         base, headers = target(request)
 
         try:
-            payload: dict[str, Any] = await request.json()
+            payload: Any = await request.json()
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="invalid JSON body") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="the request body must be a JSON object")
 
         url = f"{base}{path}"
         if not payload.get("stream"):
