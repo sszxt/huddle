@@ -31,7 +31,7 @@ from huddle.discovery import Identity, load_identity
 from huddle.gguf import ModelInfo, read_gguf
 from huddle.hardware import NodeHardware, probe
 from huddle.llamacpp import detect_out_of_memory
-from huddle.membership import Membership
+from huddle.membership import Member, Membership
 from huddle.process import ProcessError
 from huddle.state import StateStore
 from huddle.tasks import spawn
@@ -821,7 +821,41 @@ class ClusterService:
                 if resume is not None and self.state is not None:
                     self.state.clear_resume()
                 return
+            newer = self._newer_resume()
+            if newer is not None:
+                # After a power cut, every node that was ever asked to serve
+                # comes back meaning to. Each would leave the others out of its
+                # plan as heads, so both would run on their own GPUs alone,
+                # forever. The most recent decision is the one a person made
+                # last; the rest stand down and lend to it.
+                log.info(
+                    "not resuming %s: %s was asked to serve more recently", model, newer.display
+                )
+                if resume is not None and self.state is not None:
+                    self.state.clear_resume()
+                return
         await self.start_with_retry(model)
+
+    def _newer_resume(self) -> Member | None:
+        """Another live node about to resume a model it was asked for after ours.
+
+        Ties (the same second, which only a test produces) go to the larger id,
+        so exactly one node of any pair proceeds.
+        """
+        if self.membership is None:
+            return None
+        mine = self.state.load().resume_since if self.state is not None else None
+        key = (mine if mine is not None else float("-inf"), self.identity.id)
+        newer = [
+            member
+            for member in self.membership.known()
+            if member.alive
+            and member.report is not None
+            and member.report.can_head
+            and member.report.resume_since is not None
+            and (member.report.resume_since, member.id or "") > key
+        ]
+        return newer[0] if newer else None
 
 
 def _detail(response: httpx.Response) -> str:

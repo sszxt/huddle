@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from huddle.config import HuddleConfig, PeerConfig
 from huddle.discovery import PROTO, DiscoveredPeer, Identity, OnDown, OnUp
@@ -277,8 +277,14 @@ class Membership:
         task.add_done_callback(self._polls.discard)
 
     async def _poll_loop(self) -> None:
+        # Liveness for the whole cluster comes from this loop. If it ended, a
+        # dead head would stay "head" in this node's table for good, so no
+        # single bad round may end it.
         while True:
-            await self.refresh()
+            try:
+                await self.refresh()
+            except Exception:
+                log.exception("membership: a polling round failed; continuing")
             await asyncio.sleep(self.config.discovery.poll_interval)
 
     async def refresh(self, key: str | None = None) -> None:
@@ -288,7 +294,10 @@ class Membership:
             if member is not None:
                 await self._poll(member)
             return
-        await asyncio.gather(*(self._poll(member) for member in list(self.members.values())))
+        await asyncio.gather(
+            *(self._poll(member) for member in list(self.members.values())),
+            return_exceptions=True,
+        )
 
     async def _poll(self, member: Member) -> None:
         client = self._client
@@ -303,23 +312,45 @@ class Membership:
             else:
                 response.raise_for_status()
                 report = NodeReport.model_validate(response.json())
-        except (httpx.HTTPError, ValidationError, ValueError) as exc:
-            member.misses += 1
-            member.error = _describe(exc)
-            if was_alive and not member.alive:
-                log.info("membership: %s is offline (%s)", member.name, member.error)
-                self.changed.set()
+        except Exception as exc:
+            # Anything at all is a miss, not just the expected network errors:
+            # an address that is not a valid URL (an unbracketed IPv6 one, say)
+            # raises httpx.InvalidURL, which is not an HTTPError. Escaping from
+            # here used to end the polling loop, and with it every node's
+            # liveness, silently.
+            self._missed(member, _describe(exc), was_alive)
             return
 
         if report.id is not None and report.id == self.identity.id:
             # A configured or remembered address that turned out to be us.
             self.members.pop(member.key, None)
             return
+        if report.id is not None and member.id is not None and report.id != member.id:
+            if member.source != "configured":
+                # Another node now answers at this address: a DHCP lease moved,
+                # or the PC was reinstalled. Taking its report would make this
+                # entry a second copy of that node, planned twice: its GPU
+                # counted twice, its endpoint twice in --rpc. The node itself
+                # is found under its own id.
+                member.misses = max(member.misses, MISSES_OFFLINE - 1)
+                self._missed(member, "this address now answers as another node", was_alive)
+                return
+            # A configured address is a decision about the address: follow
+            # whatever node now answers there.
+            log.info("membership: %s now answers with a new identity", member.name)
+            member.id = report.id
         if report.id is not None:
             member.id = member.id or report.id
         member.report, member.misses, member.error = report, 0, None
         member.llamacpp = report.llamacpp or member.llamacpp
         if not was_alive or was_role != report.role:
+            self.changed.set()
+
+    def _missed(self, member: Member, error: str, was_alive: bool) -> None:
+        member.misses += 1
+        member.error = error
+        if was_alive and not member.alive:
+            log.info("membership: %s is offline (%s)", member.name, member.error)
             self.changed.set()
 
     async def _legacy_report(
@@ -329,6 +360,8 @@ class Membership:
         response = await client.get(f"{base}/agent/rpc", timeout=POLL_TIMEOUT)
         response.raise_for_status()
         rpc = response.json()
+        if not isinstance(rpc, dict):
+            raise ValueError("not a Huddle agent: /agent/rpc is not an object")
         busy = bool(rpc.get("running") or rpc.get("foreign"))
         return NodeReport(
             name=member.name,
@@ -374,14 +407,16 @@ class Membership:
         have not answered yet, so the plan counts them as unreachable and the
         start waits for them rather than shrinking the cluster.
         """
-        peers: list[PeerConfig] = []
+        configured: list[PeerConfig] = []
+        live: list[PeerConfig] = []
+        awaited: list[PeerConfig] = []
         for member in self.known():
             if member.source == "configured":
-                peers.append(member.peer())
+                configured.append(member.peer())
                 continue
             if not member.alive:
                 if member.source == "remembered":
-                    peers.append(member.peer())
+                    awaited.append(member.peer())
                 continue
             report = member.report
             assert report is not None
@@ -399,7 +434,18 @@ class Membership:
                     report.llamacpp or member.llamacpp,
                 )
                 continue
-            peers.append(member.peer())
+            live.append(member.peer())
+
+        # One worker per address, however many entries point at it: a node
+        # listed twice would have its GPU counted twice and its endpoint passed
+        # to --rpc twice. A written-down address wins, then a node answering
+        # now, then one only remembered (which may be what used to live there).
+        peers: list[PeerConfig] = []
+        endpoints: set[str] = set()
+        for peer in (*configured, *live, *awaited):
+            if peer.rpc_endpoint not in endpoints:
+                endpoints.add(peer.rpc_endpoint)
+                peers.append(peer)
         return peers
 
 
