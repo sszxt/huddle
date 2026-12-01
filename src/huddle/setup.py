@@ -24,9 +24,11 @@ import contextlib
 import dataclasses
 import grp
 import hashlib
+import ipaddress
 import json
 import os
 import platform
+import pwd
 import shutil
 import subprocess
 import sys
@@ -101,8 +103,15 @@ class Runner:
     ) -> subprocess.CompletedProcess[str]:
         command = [*self.sudo, *argv] if sudo and os.geteuid() != 0 else list(argv)
         try:
+            # The C locale: output is parsed here ("Status: active"), and ufw
+            # translates its messages.
             result = subprocess.run(
-                command, input=input, text=True, capture_output=True, check=False
+                command,
+                input=input,
+                text=True,
+                capture_output=True,
+                check=False,
+                env={**os.environ, "LC_ALL": "C"},
             )
         except OSError as exc:
             raise SetupError(f"could not run {command[0]}: {exc}") from exc
@@ -232,14 +241,23 @@ def install_llamacpp(
         extract_release(archive, target)
     finally:
         archive.unlink(missing_ok=True)
-
-    # Earlier releases are dead weight once this one is in place; a node only
-    # ever runs the pinned build.
-    for other in root.iterdir():
-        if other.is_dir() and other != target:
-            shutil.rmtree(other, ignore_errors=True)
     echo(f"✓ llama.cpp {pin.release} installed in {target}")
     return server
+
+
+def prune_releases(root: Path, keep: Path) -> None:
+    """Remove every installed release but ``keep``.
+
+    Called only once the service runs the new one. A running node still uses
+    the old release until it restarts; removed earlier, a setup that then
+    stopped (a cancelled sudo prompt, a missing package) left the node pointing
+    at a deleted llama-server until someone re-ran setup.
+    """
+    if not root.is_dir():
+        return
+    for other in root.iterdir():
+        if other.is_dir() and other != keep:
+            shutil.rmtree(other, ignore_errors=True)
 
 
 def missing_libraries(ldd_output: str) -> set[str]:
@@ -355,13 +373,18 @@ def config_text(*, cluster: str, models_dir: Path) -> str:
     )
 
 
-def write_config(path: Path, *, cluster: str, models_dir: Path, echo: Echo) -> None:
+def write_config(path: Path, *, cluster: str, models_dir: Path, echo: Echo) -> bool:
+    """Write a starting config unless one exists. Returns whether it wrote one."""
     if path.exists():
         echo(f"✓ keeping existing config {path}")
-        return
+        return False
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(config_text(cluster=cluster, models_dir=models_dir))
+    # This user only: it is where api.api_key goes once someone sets one.
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(config_text(cluster=cluster, models_dir=models_dir))
     echo(f"✓ wrote {path}")
+    return True
 
 
 # -- the service -----------------------------------------------------------------------
@@ -393,6 +416,23 @@ def existing_groups(names: Sequence[str]) -> list[str]:
     return groups
 
 
+def _systemd_quote(value: str) -> str:
+    """A value for a unit file: ``%`` is a specifier there, and spaces split."""
+    escaped = value.replace("%", "%%")
+    if any(ch.isspace() for ch in escaped) or '"' in escaped:
+        return '"' + escaped.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return escaped
+
+
+def _environment(name: str, value: str) -> str:
+    return f"Environment={_systemd_quote(f'{name}={value}')}"
+
+
+# Where Huddle keeps things, if this user moved them: the service must look in
+# the same place `huddle setup` installed llama.cpp and the accounts database.
+XDG_VARIABLES = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
+
+
 def unit_text(
     *,
     user: str,
@@ -400,7 +440,12 @@ def unit_text(
     executable: Path,
     config: Path,
     groups: Sequence[str] = (),
+    environment: dict[str, str] | None = None,
+    environment_file: Path | None = None,
 ) -> str:
+    # Optional ("-"): variables a person adds without editing the unit, such as
+    # HF_TOKEN for gated downloads. .env.example in the repository lists them.
+    env_file = [f"EnvironmentFile=-{_systemd_quote(str(environment_file))}"]
     lines = [
         f"{UNIT_MARKER}. Re-run it to update; `huddle uninstall` removes it.",
         "[Unit]",
@@ -412,10 +457,12 @@ def unit_text(
         "[Service]",
         "Type=exec",
         f"User={user}",
-        f"WorkingDirectory={home}",
-        f"Environment=HUDDLE_CONFIG={config}",
-        f"Environment=PATH={executable.parent}:/usr/local/bin:/usr/bin:/bin",
-        f"ExecStart={executable} serve",
+        f"WorkingDirectory={_systemd_quote(str(home))}",
+        _environment("HUDDLE_CONFIG", str(config)),
+        _environment("PATH", f"{executable.parent}:/usr/local/bin:/usr/bin:/bin"),
+        *(_environment(name, value) for name, value in sorted((environment or {}).items())),
+        *(env_file if environment_file is not None else []),
+        f"ExecStart={_systemd_quote(str(executable))} serve",
         "Restart=on-failure",
         "RestartSec=5",
         "# 143 is SIGTERM's exit status: a stop we asked for, not a failure.",
@@ -469,12 +516,24 @@ def wait_for_api(port: int, *, timeout: float = 30.0) -> bool:
 
 
 def detect_firewall(runner: Runner) -> Firewall | None:
-    """The firewall that is actually filtering, if any."""
+    """The firewall that is actually filtering, if any.
+
+    An unanswered question is not "no firewall": a refused sudo used to read as
+    "no active firewall" while ufw went on dropping Huddle's ports, which is
+    exactly the timeout this step exists to prevent.
+    """
     if shutil.which("ufw"):
-        status = runner.run(["ufw", "status"], sudo=True, check=False).stdout
-        if "Status: active" in status:
+        result = runner.run(["ufw", "status"], sudo=True, check=False)
+        if result.returncode != 0:
+            raise SetupError(
+                "could not ask ufw whether it is active (was sudo refused?); re-run setup, "
+                "or skip this step with --no-firewall and open the ports yourself"
+            )
+        if "Status: active" in result.stdout:
             return "ufw"
     if shutil.which("firewall-cmd"):
+        # firewall-cmd --state exits non-zero when firewalld is not running;
+        # its output says which.
         state = runner.run(["firewall-cmd", "--state"], sudo=True, check=False).stdout
         if state.strip() == "running":
             return "firewalld"
@@ -497,20 +556,37 @@ def firewall_commands(
             for port in ports
         ]
     action = "--remove-rich-rule" if remove else "--add-rich-rule"
-    return [
-        [
-            "firewall-cmd",
-            "--permanent",
-            f'{action}=rule family="ipv4" source address="{subnet}" '
-            f'port port="{port}" protocol="tcp" accept',
-        ]
+    rules = [
+        f'rule family="ipv4" source address="{subnet}" port port="{port}" protocol="tcp" accept'
         for port in ports
-    ] + [["firewall-cmd", "--reload"]]
+    ]
+    # Discovery is mDNS (udp/5353). Ubuntu's ufw allows it by default; firewalld
+    # zones such as "public" on Fedora Server do not, and then nodes simply
+    # never find each other.
+    rules.append(f'rule family="ipv4" source address="{subnet}" service name="mdns" accept')
+    return [["firewall-cmd", "--permanent", f"{action}={rule}"] for rule in rules] + [
+        ["firewall-cmd", "--reload"]
+    ]
 
 
 def local_subnet() -> str | None:
     address = default_route_address()
     return subnet_of(address, local_addresses()) if address else None
+
+
+def lan_subnet_problem(subnet: str) -> str | None:
+    """Why ``subnet`` is not a home or office LAN to open ports to, if it is not.
+
+    The subnet comes from the default route. Behind a full-tunnel VPN or a
+    Tailscale exit node that is a /32 tunnel address, so opening it would not
+    let LAN peers in; on a public address it would let the internet in.
+    """
+    network = ipaddress.ip_network(subnet, strict=False)
+    if network.prefixlen > 30:
+        return f"{subnet} is a single address (a VPN tunnel?), not the LAN"
+    if not network.is_private:
+        return f"{subnet} is not a private network"
+    return None
 
 
 # -- what setup did, for uninstall -------------------------------------------------------
@@ -573,7 +649,7 @@ def run_setup(
     report_devices(server, echo)
 
     config_file = paths.default_config_file()
-    write_config(
+    wrote = write_config(
         config_file,
         cluster=cluster or "default",
         models_dir=models_dir or paths.default_models_dir(),
@@ -581,44 +657,40 @@ def run_setup(
     )
     config = HuddleConfig.load(config_file)
     config.models.dir.mkdir(parents=True, exist_ok=True)
+    if not wrote:
+        # Re-running setup never rewrites a config someone may have edited, so
+        # an option that disagrees with it does nothing: say so.
+        if cluster is not None and cluster != config.discovery.cluster:
+            echo(f"! {config_file} sets cluster {config.discovery.cluster!r}; edit it there")
+            echo(f"  to use {cluster!r} (the option is ignored once a config exists)")
+        if models_dir is not None and models_dir != config.models.dir:
+            echo(f"! {config_file} sets models.dir {config.models.dir}; edit it there")
+            echo(f"  to use {models_dir} (the option is ignored once a config exists)")
 
     record = Installed.load(record_file())
     if firewall:
-        kind = detect_firewall(runner)
-        subnet = local_subnet()
-        ports = [config.api.port, config.rpc.port]
-        if kind is None:
-            echo("✓ no active firewall to configure")
-        elif subnet is None:
-            echo(f"! {kind} is active but this machine's subnet is unknown; open ports")
-            echo(f"  {', '.join(map(str, ports))}/tcp to your LAN yourself")
-        else:
-            if record.firewall and record.subnet and record.subnet != subnet:
-                # The network changed since the last run: close what was opened
-                # to the old one rather than leave it open forever.
-                for command in firewall_commands(
-                    record.firewall, record.subnet, record.ports, remove=True
-                ):
-                    runner.run(command, sudo=True, check=False)
-            for command in firewall_commands(kind, subnet, ports):
-                runner.run(command, sudo=True)
-            record.firewall, record.subnet, record.ports = kind, subnet, ports
-            echo(f"✓ {kind}: opened {', '.join(map(str, ports))}/tcp to {subnet}")
+        open_firewall(record, config, runner, echo)
 
     if service:
         if shutil.which("systemctl") is None:
             echo("! no systemd here: start Huddle yourself with `huddle serve`")
         else:
             unit = unit_text(
-                user=os.environ.get("USER") or Path.home().name,
+                user=pwd.getpwuid(os.getuid()).pw_name,
                 home=Path.home(),
                 executable=huddle_executable(),
                 config=config_file,
                 groups=existing_groups(("render", "video")),
+                environment={
+                    name: os.environ[name] for name in XDG_VARIABLES if os.environ.get(name)
+                },
+                environment_file=paths.config_dir() / "huddle.env",
             )
             install_service(unit, runner, echo)
             record.service = True
     record.save(record_file())
+    # Only now: until the restart above, a running service still uses the old one.
+    prune_releases(paths.llamacpp_root(), keep=server.parent)
 
     if service and record.service:
         if wait_for_api(config.api.port):
@@ -630,6 +702,41 @@ def run_setup(
     else:
         echo("")
         echo("✓ set up. Start it with `huddle serve`")
+
+
+def open_firewall(record: Installed, config: HuddleConfig, runner: Runner, echo: Echo) -> None:
+    """Open Huddle's ports to the LAN, and close whatever an earlier run opened instead."""
+    kind = detect_firewall(runner)
+    subnet = local_subnet()
+    ports = [config.api.port, config.rpc.port]
+    listed = f"{', '.join(map(str, ports))}/tcp"
+    if kind is None:
+        # Not a success: with no firewall, the unauthenticated control and RPC
+        # ports are open on every network this PC joins, café Wi-Fi included.
+        echo(f"! no active firewall: ports {listed} are reachable from any network this")
+        echo("  PC joins. On a laptop, enable ufw (`sudo ufw enable`) and re-run setup.")
+        return
+    if subnet is None:
+        echo(f"! {kind} is active but this machine's subnet is unknown; open ports")
+        echo(f"  {listed} to your LAN yourself")
+        return
+    problem = lan_subnet_problem(subnet)
+    if problem is not None:
+        echo(f"! {kind} is active but {problem}: nothing was opened. Open ports")
+        echo(f"  {listed} to your LAN yourself, or re-run setup on the LAN")
+        return
+
+    previous = (record.firewall, record.subnet, sorted(record.ports))
+    if record.firewall and record.subnet and previous != (kind, subnet, sorted(ports)):
+        # The network, the firewall or a port changed since the last run:
+        # close what was opened then rather than leave it open forever (the
+        # record is about to forget it, so uninstall could not close it).
+        for command in firewall_commands(record.firewall, record.subnet, record.ports, remove=True):
+            runner.run(command, sudo=True, check=False)
+    for command in firewall_commands(kind, subnet, ports):
+        runner.run(command, sudo=True)
+    record.firewall, record.subnet, record.ports = kind, subnet, ports
+    echo(f"✓ {kind}: opened {listed} to {subnet}")
 
 
 def run_uninstall(*, purge: bool, echo: Echo, runner: Runner | None = None) -> None:
@@ -651,9 +758,15 @@ def run_uninstall(*, purge: bool, echo: Echo, runner: Runner | None = None) -> N
     if purge:
         for directory in (paths.default_models_dir(), paths.config_dir(), paths.state_dir()):
             shutil.rmtree(directory, ignore_errors=True)
-        echo("✓ removed models, config and node identity")
+        database = paths.default_accounts_db()
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{database}{suffix}").unlink(missing_ok=True)
+        echo("✓ removed models, config, node identity, accounts and chat history")
+        echo("  a models.dir you set elsewhere is left alone, as is llama.cpp's tensor")
+        echo("  cache in ~/.cache/llama.cpp/rpc (delete it to free that disk space)")
     else:
-        echo(f"  kept your models in {paths.default_models_dir()} (use --purge to remove them)")
+        echo(f"  kept your models in {paths.default_models_dir()} and accounts and chat")
+        echo(f"  history in {paths.default_accounts_db()} (use --purge to remove them)")
     echo("  remove the command itself with: uv tool uninstall huddle")
 
 
@@ -667,9 +780,12 @@ __all__ = [
     "firewall_commands",
     "install_llamacpp",
     "install_service",
+    "lan_subnet_problem",
     "machine_arch",
     "missing_libraries",
+    "open_firewall",
     "packages_for",
+    "prune_releases",
     "run_setup",
     "run_uninstall",
     "unit_text",

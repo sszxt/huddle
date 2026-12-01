@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
+import stat
 import subprocess
 import tarfile
 from collections.abc import Sequence
@@ -26,17 +28,21 @@ from huddle.setup import (
     SetupError,
     build_matches,
     config_text,
+    detect_firewall,
     download,
     extract_release,
     firewall_commands,
     install_llamacpp,
     install_service,
+    lan_subnet_problem,
     machine_arch,
     missing_libraries,
     packages_for,
+    prune_releases,
     run_setup,
     run_uninstall,
     unit_text,
+    write_config,
 )
 
 VERSION = "version: 0.4.1-dev (build 10976, commit 987498f45)"
@@ -199,7 +205,7 @@ def test_install_downloads_once_then_reuses(tmp_path: Path) -> None:
     server = install_llamacpp(PIN, root=root, arch="x64", echo=lambda _l: None, fetch=fetch)
     assert server == root / "b10976" / "llama-server"
     assert len(fetched) == 1 and fetched[0].endswith("llama-b10976-bin-ubuntu-vulkan-x64.tar.gz")
-    assert not (root / "b9999").exists(), "old releases are removed"
+    assert (root / "b9999").exists(), "a running service still uses it until it restarts"
     assert not list(root.glob("*.download"))
 
     lines: list[str] = []
@@ -439,3 +445,246 @@ def test_uninstall_undoes_what_setup_recorded(monkeypatch: pytest.MonkeyPatch) -
     assert not paths.llamacpp_root().exists()
     assert paths.default_models_dir().exists(), "models survive without --purge"
     assert not (paths.state_dir() / "setup.json").exists()
+
+
+# -- hardening found in review ---------------------------------------------------------------
+
+
+def test_old_releases_are_pruned_only_after_the_service_restarts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pruned before the restart, a setup that then stopped (a cancelled sudo
+    prompt) left the running node pointing at a deleted llama-server."""
+    root = paths.llamacpp_root()
+    (root / "b9999").mkdir(parents=True)
+    new = root / "b10976"
+    new.mkdir()
+    events: list[str] = []
+    monkeypatch.setattr("huddle.setup.install_llamacpp", lambda *a, **k: new / "llama-server")
+    monkeypatch.setattr("huddle.setup.ensure_libraries", lambda *_a, **_k: None)
+    monkeypatch.setattr("huddle.setup.report_devices", lambda *_a, **_k: None)
+    monkeypatch.setattr("huddle.setup.shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr("huddle.setup.huddle_executable", lambda: Path("/opt/huddle/bin/huddle"))
+    monkeypatch.setattr("huddle.setup.wait_for_api", lambda port: True)
+
+    def install(unit: str, runner: Runner, echo: object) -> None:
+        events.append(f"restart, old release present: {(root / 'b9999').exists()}")
+
+    monkeypatch.setattr("huddle.setup.install_service", install)
+    run_setup(
+        cluster=None,
+        models_dir=None,
+        service=True,
+        firewall=False,
+        echo=lambda _l: None,
+        runner=FakeRunner(),
+    )
+    assert events == ["restart, old release present: True"]
+    assert not (root / "b9999").exists()
+    assert new.exists()
+
+
+def test_prune_releases_keeps_only_the_one_named(tmp_path: Path) -> None:
+    for name in ("b1", "b2", "b3"):
+        (tmp_path / name).mkdir()
+    prune_releases(tmp_path, keep=tmp_path / "b2")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["b2"]
+    prune_releases(tmp_path / "absent", keep=tmp_path)  # nothing installed yet: fine
+
+
+def test_a_refused_sudo_is_not_reported_as_no_firewall(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Refused(FakeRunner):
+        def run(
+            self,
+            argv: Sequence[str],
+            *,
+            sudo: bool = False,
+            input: str | None = None,
+            check: bool = True,
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(list(argv), 1, "", "sudo: a password is required")
+
+    monkeypatch.setattr("huddle.setup.shutil.which", lambda name: "/usr/sbin/ufw")
+    with pytest.raises(SetupError, match="could not ask ufw"):
+        detect_firewall(Refused())
+
+
+def test_an_active_ufw_is_detected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "huddle.setup.shutil.which", lambda name: "/usr/sbin/ufw" if name == "ufw" else None
+    )
+    assert detect_firewall(FakeRunner({"ufw": "Status: active\n"})) == "ufw"
+    assert detect_firewall(FakeRunner({"ufw": "Status: inactive\n"})) is None
+
+
+def test_commands_run_in_the_c_locale(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ufw translates "Status: active"; parsing a German one found no firewall."""
+    seen: dict[str, object] = {}
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("huddle.setup.subprocess.run", fake_run)
+    Runner().run(["true"])
+    env = seen["env"]
+    assert isinstance(env, dict) and env["LC_ALL"] == "C"
+
+
+def test_firewalld_also_lets_discovery_through() -> None:
+    """mDNS is udp/5353; firewalld's public zone drops it, and nodes never meet."""
+    commands = [" ".join(c) for c in firewall_commands("firewalld", "10.0.0.0/24", [8000])]
+    assert any('service name="mdns" accept' in c and "10.0.0.0/24" in c for c in commands)
+    removals = [" ".join(c) for c in firewall_commands("firewalld", "10.0.0.0/24", [], remove=True)]
+    assert any("--remove-rich-rule" in c and "mdns" in c for c in removals)
+
+
+@pytest.mark.parametrize(
+    ("subnet", "problem"),
+    [
+        ("192.168.0.0/24", None),
+        ("10.20.0.0/16", None),
+        ("100.101.102.103/32", "single address"),
+        ("10.8.0.2/32", "single address"),
+        ("8.8.8.0/24", "not a private network"),
+    ],
+)
+def test_only_a_private_lan_is_opened(subnet: str, problem: str | None) -> None:
+    found = lan_subnet_problem(subnet)
+    if problem is None:
+        assert found is None
+    else:
+        assert found is not None and problem in found
+
+
+@pytest.mark.usefixtures("no_downloads")
+def test_a_vpn_tunnel_address_opens_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("huddle.setup.detect_firewall", lambda _runner: "ufw")
+    monkeypatch.setattr("huddle.setup.local_subnet", lambda: "100.101.102.103/32")
+    runner = FakeRunner()
+    lines: list[str] = []
+    run_setup(
+        cluster=None,
+        models_dir=None,
+        service=False,
+        firewall=True,
+        echo=lines.append,
+        runner=runner,
+    )
+    assert not [c for c in runner.commands() if c.startswith("ufw allow")]
+    assert any("single address" in line for line in lines)
+
+
+@pytest.mark.usefixtures("no_downloads")
+def test_no_firewall_is_a_warning_not_a_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("huddle.setup.detect_firewall", lambda _runner: None)
+    lines: list[str] = []
+    run_setup(
+        cluster=None,
+        models_dir=None,
+        service=False,
+        firewall=True,
+        echo=lines.append,
+        runner=FakeRunner(),
+    )
+    warning = [line for line in lines if "no active firewall" in line]
+    assert warning and warning[0].startswith("!"), lines
+
+
+@pytest.mark.usefixtures("no_downloads")
+def test_changing_a_port_closes_the_rule_for_the_old_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a changed subnet used to close old rules; a changed port stayed open
+    and was then forgotten, so uninstall could not close it either."""
+    Installed(firewall="ufw", subnet="192.168.0.0/24", ports=[8000, 50000]).save(
+        paths.state_dir() / "setup.json"
+    )
+    monkeypatch.setattr("huddle.setup.detect_firewall", lambda _runner: "ufw")
+    monkeypatch.setattr("huddle.setup.local_subnet", lambda: "192.168.0.0/24")
+    runner = FakeRunner()
+    run_setup(
+        cluster=None,
+        models_dir=None,
+        service=False,
+        firewall=True,
+        echo=lambda _l: None,
+        runner=runner,
+    )
+    assert "ufw delete allow from 192.168.0.0/24 to any port 50000 proto tcp" in runner.commands()
+    assert Installed.load(paths.state_dir() / "setup.json").ports == [8000, 50052]
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="POSIX file permissions")
+def test_the_config_is_written_private(tmp_path: Path) -> None:
+    """It is where api.api_key goes."""
+    path = tmp_path / "huddle.yaml"
+    previous = os.umask(0o022)
+    try:
+        assert write_config(path, cluster="c", models_dir=tmp_path, echo=lambda _l: None)
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert not write_config(path, cluster="c", models_dir=tmp_path, echo=lambda _l: None)
+
+
+@pytest.mark.usefixtures("no_downloads")
+def test_options_an_existing_config_overrides_are_called_out() -> None:
+    config = paths.default_config_file()
+    config.parent.mkdir(parents=True)
+    config.write_text("discovery:\n  cluster: mine\n")
+    lines: list[str] = []
+    run_setup(
+        cluster="other",
+        models_dir=None,
+        service=False,
+        firewall=False,
+        echo=lines.append,
+        runner=FakeRunner(),
+    )
+    assert any("sets cluster 'mine'" in line for line in lines), lines
+
+
+def test_the_unit_survives_unusual_paths_and_moved_data_dirs() -> None:
+    unit = unit_text(
+        user="u",
+        home=Path("/home/u"),
+        executable=Path("/home/u/My Tools/huddle"),
+        config=Path("/home/u/100%/huddle.yaml"),
+        environment={"XDG_DATA_HOME": "/data/u"},
+    )
+    assert 'ExecStart="/home/u/My Tools/huddle" serve' in unit
+    assert "Environment=HUDDLE_CONFIG=/home/u/100%%/huddle.yaml" in unit, "% is a specifier"
+    assert 'Environment="PATH=/home/u/My Tools:/usr/local/bin:/usr/bin:/bin"' in unit
+    assert "Environment=XDG_DATA_HOME=/data/u" in unit
+
+
+def test_the_unit_reads_an_optional_environment_file() -> None:
+    """Where HF_TOKEN and HUDDLE_* overrides go (see .env.example); "-" makes
+    it optional, so a node without one still starts."""
+    unit = unit_text(
+        user="u",
+        home=Path("/home/u"),
+        executable=Path("/h/huddle"),
+        config=Path("/c"),
+        environment_file=Path("/home/u/.config/huddle/huddle.env"),
+    )
+    assert "EnvironmentFile=-/home/u/.config/huddle/huddle.env\n" in unit
+    assert unit.index("EnvironmentFile") < unit.index("ExecStart")
+
+
+def test_purge_removes_accounts_and_chat_history() -> None:
+    database = paths.default_accounts_db()
+    database.parent.mkdir(parents=True)
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{database}{suffix}").write_text("chats")
+    lines: list[str] = []
+    run_uninstall(purge=True, echo=lines.append, runner=FakeRunner())
+    assert not any(Path(f"{database}{s}").exists() for s in ("", "-wal", "-shm"))
+    assert any("tensor" in line for line in lines), "the RPC cache is mentioned, not hidden"
+
+
+def test_without_purge_the_chat_history_is_kept() -> None:
+    database = paths.default_accounts_db()
+    database.parent.mkdir(parents=True)
+    database.write_text("chats")
+    run_uninstall(purge=False, echo=lambda _l: None, runner=FakeRunner())
+    assert database.exists()

@@ -214,6 +214,19 @@ def test_ports_that_clash_are_refused(section: dict[str, Any], clash: str) -> No
         HuddleConfig.model_validate(section)
 
 
+def test_env_example_lists_exactly_the_variables_huddle_reads() -> None:
+    """.env.example is documentation people copy: no variable in it may be one
+    Huddle ignores, and no override may be missing from it."""
+    import re
+
+    from huddle.config import _ENV_OVERRIDES
+
+    text = (Path(__file__).parents[1] / ".env.example").read_text()
+    listed = set(re.findall(r"^#? ?([A-Z][A-Z0-9_]+)=", text, re.MULTILINE))
+    read = {*_ENV_OVERRIDES, "HUDDLE_CONFIG", "HF_TOKEN"}
+    assert listed == read
+
+
 @pytest.mark.parametrize("section", [{"ctx_size": 0}, {"ctx_size": -4096}, {"parallel": 0}])
 def test_context_and_slots_must_be_positive(section: dict[str, Any]) -> None:
     """A context of 0 would be planned as no KV cache at all."""
