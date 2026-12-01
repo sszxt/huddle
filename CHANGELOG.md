@@ -9,7 +9,82 @@ told and nothing more.
 
 ## [Unreleased]
 
+Production-readiness pass (2026-12-01): see PRODUCTION_READINESS_REPORT.md for
+every finding and its test. All of it is unit-tested against the fakes and the
+web UI was driven in headless Chrome; none of it has run on GPU hardware.
+
+### Security
+- Writes that a browser marks as coming from another site are refused on every
+  route. Before, any web page a LAN user opened could stop the cluster, start a
+  model or stop a worker another PC was borrowing (`/cluster/*` and `/agent/*`
+  take no body, so nothing gave the request away).
+- The web UI is served with a Content-Security-Policy, `nosniff`, a same-origin
+  referrer policy and no framing. Images in model output are links, not
+  fetched: a fetched image URL could carry the conversation elsewhere.
+- The accounts database's `-wal` and `-shm` files were created readable by
+  every local user (0644); now 0600, repaired on every start. The config file
+  setup writes is 0600 (it is where `api.api_key` goes).
+- `huddle setup` warns when no firewall is active instead of reporting success,
+  no longer reads a refused sudo as "no firewall", and refuses to open ports to
+  a VPN tunnel address or a public network.
+- mDNS records with unusable ports or addresses are ignored.
+
+### Fixed
+- A stop that arrived during a model load was undone when the load finished:
+  the model came straight back, counted as a crash, and in a handover between
+  PCs two heads could end up running.
+- After a DHCP lease moved or a PC was reinstalled, the old entry adopted the
+  new node's report, and that node's GPU was planned twice.
+- A log line over 64 KiB from llama-server (a whole prompt at `-lv 5`) stopped
+  Huddle reading its output; once the pipe filled, llama-server blocked and the
+  cluster hung.
+- Membership polling, the supervisor and other background tasks could die on
+  an unexpected error without a word; polling now survives any one failure and
+  every background task logs its failure.
+- A worker on a PC that lost power was never treated as lost; past its lease
+  it now is, and the cluster rebuilds before a request hangs on it.
+- Hardware probes and GGUF reads ran on the event loop, stalling replies and
+  peers' state polls during every plan.
+- After a power cut, two PCs that had both been asked to serve each started;
+  the more recent decision now wins and the other lends instead.
+- A manual model load reported "backend_down", and chat requests during it were
+  told to load a model; both now say it is loading, with a Retry-After.
+- A missing llama.cpp binary answered 500 on `/agent/*`; now 409 with the reason.
+- Starting again after the head died duplicated the worker list.
+- A leftover llama-server on the backend port could pass for a new one.
+- The lease watcher could stop a worker that a new head had just borrowed.
+- Supervisor decisions made before waiting for the cluster lock could tear down
+  a model switched in meanwhile.
+- `/v1/*` bodies that are valid JSON but not objects answered 500.
+- Config: an empty section plus a `HUDDLE_*` override crashed; ports are
+  range-checked and must not clash; `ctx_size`/`parallel` must be positive; a
+  file that is not a mapping says so.
+- `huddle model` with no default model printed a traceback.
+- Stopping the service waited forever for open streams; now 10 seconds.
+- Setup: old llama.cpp releases are removed only after the service restarts;
+  changing a port closes the old firewall rule; firewalld lets mDNS through;
+  the unit honours moved XDG directories and quotes paths; options an existing
+  config overrides are reported; `--purge` removes accounts and chat history.
+- install.sh installs at the versions in `constraints.txt` (from `uv.lock`)
+  and runs nothing if the download is cut off.
+- Web UI: Enter in a confirmation dialog confirmed even with Cancel focused;
+  a chat deleted while its reply streamed came back; a reply stopped before
+  its first token, or interrupted by a reload, showed a loading skeleton
+  forever; a second chat's reply took the first one's Stop button; a failed
+  history load showed the browser's own chats as the account's; sign-out and
+  download failures were silent; keyboard focus was invisible and message
+  actions unreachable by keyboard.
+
 ### Added
+- `~/.config/huddle/huddle.env`, loaded by the service if present, and
+  `.env.example` listing the variables Huddle reads (`HF_TOKEN`, `HUDDLE_*`).
+- `docs/DEPLOYMENT.md`; `PRODUCTION_READINESS_REPORT.md`.
+- Tests for the CLI, races, membership failures, hostile mDNS records, the
+  installer script and the UI's API contract; `scripts/ui-smoke/` drives the
+  web UI in headless Chrome. CI checks shell scripts, `constraints.txt`, the
+  llama.cpp pin against the release's published digests, and runs the UI check.
+
+### Added (earlier in this release)
 - Web UI accounts: the first account is the admin, later sign-ups wait for
   approval, and each user's chat history is kept on the PC serving the page
   (SQLite, scrypt password hashes). Unit-tested; not yet run on a real node.
@@ -23,7 +98,7 @@ told and nothing more.
   be reached, 504 on a timeout. A stream that dies part-way ends with an error
   event and `[DONE]` instead of silently stopping.
 
-### Fixed
+### Fixed (earlier in this release)
 - A model named in a request (`/cluster/start`, `/cluster/model`,
   `/cluster/plan`, `/agent/backend/start`) can no longer be an absolute path or
   contain `..`; it must be a plain `.gguf` file name. Download requests are
