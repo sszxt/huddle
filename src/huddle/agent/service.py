@@ -12,6 +12,7 @@ import contextlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 from pydantic import BaseModel
@@ -20,6 +21,7 @@ from huddle.config import HuddleConfig
 from huddle.hardware import NodeHardware, probe
 from huddle.llamacpp import (
     DIAGNOSTIC_LINES,
+    LlamaCppError,
     build_llama_server_argv,
     build_rpc_server_argv,
     parse_layer_assignments,
@@ -50,6 +52,20 @@ class LentError(ProcessError):
 
 class BusyError(ProcessError):
     """This node is using its own GPU, so it has nothing to lend."""
+
+
+def _require(path: Path, *, role: str) -> Path:
+    """``require_binary``, failing the way every other start failure does.
+
+    A missing binary is a reason a start cannot happen, like a missing model:
+    the routes answer it with 409 and the message. Left as ``LlamaCppError`` it
+    escaped every handler as a bare 500, and a head borrowing this node's GPU
+    saw only "500 Internal Server Error".
+    """
+    try:
+        return require_binary(path, role=role)
+    except LlamaCppError as exc:
+        raise ProcessError(str(exc)) from exc
 
 
 class BackendStatus(BaseModel):
@@ -175,7 +191,7 @@ class BackendService:
             # an out-of-memory signature would react to a failure that is not
             # this one.
             self._last_attempt = None
-            binary = require_binary(self.config.binaries.llama_server, role="llama-server")
+            binary = _require(self.config.binaries.llama_server, role="llama-server")
             model_path = self.config.models.resolve(model)
             if not model_path.exists():
                 raise ProcessError(f"model not found: {model_path}")
@@ -311,7 +327,7 @@ class BackendService:
             if binary is None:
                 raise ProcessError("no rpc_server binary configured for this node")
             # Upstream builds it as ggml-rpc-server; the config names the path.
-            require_binary(binary, role="rpc-server")
+            _require(binary, role="rpc-server")
 
             argv = build_rpc_server_argv(binary, self.config.rpc)
             process = ManagedProcess("rpc-server", argv)
