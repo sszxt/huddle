@@ -32,6 +32,7 @@ from huddle.membership import NodeReport, ReportProvider
 from huddle.process import ProcessError
 from huddle.sameorigin import SameOriginMiddleware
 from huddle.system import SystemInfo, probe_system
+from huddle.tasks import spawn
 
 log = logging.getLogger("huddle")
 
@@ -180,7 +181,7 @@ def create_app(config: HuddleConfig) -> FastAPI:
                 await advertiser.start()
             except Exception as exc:
                 log.error("discovery: could not advertise: %s", exc)
-        leases = asyncio.create_task(service.watch_leases())
+        leases = spawn(service.watch_leases(), name="lease expiry")
         try:
             yield
         finally:

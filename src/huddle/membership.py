@@ -28,6 +28,7 @@ from pydantic import BaseModel, ValidationError
 from huddle.config import HuddleConfig, PeerConfig
 from huddle.discovery import PROTO, DiscoveredPeer, Identity, OnDown, OnUp
 from huddle.llamacpp import same_build
+from huddle.tasks import spawn
 
 log = logging.getLogger("huddle.membership")
 
@@ -182,7 +183,7 @@ class Membership:
             self._client = httpx.AsyncClient(timeout=POLL_TIMEOUT)
         if self.lan is not None:
             await self.lan.start(self._on_up, self._on_down)
-        self._poller = asyncio.create_task(self._poll_loop())
+        self._poller = spawn(self._poll_loop(), name="membership polling")
 
     async def stop(self) -> None:
         for task in [self._poller, *self._polls]:
@@ -271,7 +272,7 @@ class Membership:
     # -- what nodes say about themselves --------------------------------------------
 
     def _poll_soon(self, member: Member) -> None:
-        task = asyncio.create_task(self._poll(member))
+        task = spawn(self._poll(member), name=f"poll {member.name}")
         self._polls.add(task)
         task.add_done_callback(self._polls.discard)
 

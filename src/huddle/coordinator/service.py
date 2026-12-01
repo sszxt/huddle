@@ -34,6 +34,7 @@ from huddle.llamacpp import detect_out_of_memory
 from huddle.membership import Membership
 from huddle.process import ProcessError
 from huddle.state import StateStore
+from huddle.tasks import spawn
 
 # Marks a request one node passes on to another, so it is never passed on again.
 FORWARDED_HEADER = "X-Huddle-Forwarded"
@@ -462,7 +463,7 @@ class ClusterService:
 
     def _start_watching(self) -> None:
         if self._watcher is None or self._watcher.done():
-            self._watcher = asyncio.create_task(self._watch())
+            self._watcher = spawn(self._watch(), name="supervisor")
 
     async def _stop_watching(self) -> None:
         if self._watcher is None:
@@ -730,7 +731,7 @@ class ClusterService:
 
     def _start_renewing(self) -> None:
         if self._renewer is None or self._renewer.done():
-            self._renewer = asyncio.create_task(self._renew_leases())
+            self._renewer = spawn(self._renew_leases(), name="lease renewal")
 
     async def _stop_renewing(self) -> None:
         if self._renewer is None:
