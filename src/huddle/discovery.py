@@ -27,7 +27,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
+import re
 import socket
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -333,20 +335,67 @@ async def resolve_record(zc: AsyncZeroconf, service_type: str, name: str) -> Dis
     info = AsyncServiceInfo(service_type, name)
     if not await info.async_request(zc.zeroconf, 3000):
         return None
+    return peer_from_record(name, info.properties or {}, info.port, info.parsed_addresses())
 
-    properties: dict[bytes, bytes | None] = info.properties or {}
+
+# A host name peers can put in a URL and in llama.cpp's --rpc host:port.
+_HOSTNAME = re.compile(
+    r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9-]+)*$"
+)
+
+
+def _dialable(host: str) -> bool:
+    """An IPv4 address or a host name; nothing that would change a URL's meaning.
+
+    Every node on the LAN can publish a record, and ``connect`` is pasted into
+    ``http://{connect}:{port}/...`` and into ``--rpc``. IPv6 is refused too:
+    Huddle advertises IPv4 only, and an unbracketed IPv6 address is not a
+    valid URL host.
+    """
+    try:
+        return ipaddress.ip_address(host).version == 4
+    except ValueError:
+        return _HOSTNAME.match(host) is not None
+
+
+def _port(raw: str | None, default: int | None) -> int | None:
+    value = raw if raw is not None else (str(default) if default else None)
+    if value is None or not value.isdigit():
+        return None
+    port = int(value)
+    return port if 1 <= port <= 65535 else None
+
+
+def peer_from_record(
+    name: str,
+    properties: dict[bytes, bytes | None],
+    port: int | None,
+    addresses: list[str],
+) -> DiscoveredPeer | None:
+    """A Huddle node from its mDNS record, or None if the record is not usable.
+
+    Pure, so hostile records can be tested without multicast. Anything on the
+    network can answer for ``_huddle._tcp``; a record that is malformed is
+    dropped here rather than raising inside a background task.
+    """
     node = _txt(properties, "node")
     connect = _txt(properties, "connect")
-    if not node or not connect:
+    if not node or not connect or not _dialable(connect):
+        if node or connect:
+            log.debug("discovery: ignoring %s: no usable address (%r)", name, connect)
+        return None
+    agent_port = _port(_txt(properties, "agent_port"), port or 8081)
+    rpc_port = _port(_txt(properties, "rpc_port"), 50052)
+    if agent_port is None or rpc_port is None:
+        log.debug("discovery: ignoring %s: its ports are not valid", name)
         return None
 
-    addresses = info.parsed_addresses()
     proto = _txt(properties, "proto")
     return DiscoveredPeer(
         name=node,
         host=connect,
-        agent_port=int(_txt(properties, "agent_port") or info.port or 8081),
-        rpc_port=int(_txt(properties, "rpc_port") or 50052),
+        agent_port=agent_port,
+        rpc_port=rpc_port,
         llamacpp_version=_txt(properties, "llamacpp"),
         seen_at=addresses[0] if addresses else None,
         role=_txt(properties, "role"),
@@ -431,6 +480,7 @@ __all__ = [
     "advertise_address",
     "discover",
     "load_identity",
+    "peer_from_record",
     "resolve_record",
     "service_name",
 ]
