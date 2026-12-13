@@ -115,7 +115,10 @@ def build_router(
         on once is never passed on again, so two nodes cannot bounce it.
         """
         if service.running:
-            return service.base_url, {}
+            # llama-server checks its own key on everything but /health. The
+            # caller's credentials were for Huddle; they are not passed on.
+            key = service.config.backend.api_key
+            return service.base_url, {"authorization": f"Bearer {key}"} if key else {}
         head = None
         if (
             cluster is not None

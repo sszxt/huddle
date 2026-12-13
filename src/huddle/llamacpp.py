@@ -105,12 +105,28 @@ def build_llama_server_argv(
         argv += ["--tensor-split", ",".join(f"{value:g}" for value in tensor_split)]
     if alias:
         argv += ["--alias", alias]
-    if backend.api_key:
-        argv += ["--api-key", backend.api_key]
+    # No --api-key: every local user can read a command line. The key goes in
+    # the environment instead (build_llama_server_env).
     if backend.log_file is not None:
         argv += ["--log-file", str(backend.log_file)]
     argv += backend.extra_args
     return argv
+
+
+# llama-server reads `--api-key` from this variable when the flag is absent
+# (checked in common/arg.cpp at b10976). A process's command line is readable
+# by every local user; its environment only by its owner and root.
+API_KEY_ENV = "LLAMA_API_KEY"
+
+
+def build_llama_server_env(backend: BackendConfig) -> dict[str, str]:
+    """Environment for the head ``llama-server``, which carries its API key.
+
+    Set even when there is no key: llama-server would otherwise pick up a
+    ``LLAMA_API_KEY`` left in the shell that started Huddle, and refuse
+    Huddle's own requests. An empty value means no key to llama.cpp.
+    """
+    return {API_KEY_ENV: backend.api_key or ""}
 
 
 # Matches the per-device lines of `llama-server --list-devices`, e.g.

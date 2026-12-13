@@ -23,6 +23,7 @@ from huddle.llamacpp import (
     DIAGNOSTIC_LINES,
     LlamaCppError,
     build_llama_server_argv,
+    build_llama_server_env,
     build_rpc_server_argv,
     parse_layer_assignments,
     parse_tokens_per_second,
@@ -227,7 +228,12 @@ class BackendService:
                 tensor_split=tensor_split,
                 alias=model_path.stem,
             )
-            process = ManagedProcess("llama-server", argv, keep=DIAGNOSTIC_LINES)
+            process = ManagedProcess(
+                "llama-server",
+                argv,
+                env=build_llama_server_env(backend),
+                keep=DIAGNOSTIC_LINES,
+            )
             self._last_attempt = process
             await process.start(ready=self._health_probe(), timeout=timeout)
 

@@ -96,6 +96,51 @@ async def test_requires_api_key_when_configured(huddle_config: HuddleConfig) -> 
             assert authorized.status_code == 200
 
 
+async def test_the_backend_key_reaches_llama_server_but_not_its_command_line(
+    huddle_config: HuddleConfig,
+) -> None:
+    """The fake refuses requests without the key, as llama-server does, so a 200
+    through Huddle means Huddle sent it. Before, Huddle never did: setting
+    backend.api_key turned every request into a 401, and the key sat in argv,
+    which /agent/backend serves to the whole network."""
+    huddle_config.backend.api_key = "backend-secret"
+    app = create_app(huddle_config)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://huddle.test") as http:
+            await wait_until_running(http)
+            assert (await http.get("/v1/models")).status_code == 200
+            assert (await http.post("/v1/chat/completions", json=CHAT_BODY)).status_code == 200
+            async with http.stream(
+                "POST", "/v1/chat/completions", json={**CHAT_BODY, "stream": True}
+            ) as streamed:
+                assert streamed.status_code == 200
+                await streamed.aread()
+
+            status = (await http.get("/agent/backend")).json()
+            assert status["argv"], "the backend should be running"
+            assert not any("backend-secret" in arg for arg in status["argv"])
+
+            async with httpx.AsyncClient(base_url=status["base_url"]) as direct:
+                refused = await direct.post("/v1/chat/completions", json=CHAT_BODY)
+                assert refused.status_code == 401
+                assert (await direct.get("/health")).status_code == 200
+
+
+async def test_a_key_left_in_the_shell_does_not_lock_huddle_out(
+    huddle_config: HuddleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """llama-server reads LLAMA_API_KEY when it is given no key; with no
+    backend.api_key, one inherited from Huddle's environment must not apply."""
+    monkeypatch.setenv("LLAMA_API_KEY", "left-in-the-shell")
+    app = create_app(huddle_config)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://huddle.test") as http:
+            await wait_until_running(http)
+            assert (await http.post("/v1/chat/completions", json=CHAT_BODY)).status_code == 200
+
+
 async def test_503_when_backend_is_not_running(huddle_config: HuddleConfig) -> None:
     """A stopped backend must say so, not hang or 500."""
     huddle_config.backend.autostart = False
