@@ -1,7 +1,6 @@
 """The interactive terminal dashboard: `huddle tui`.
 
-Modeled on exo's own terminal visualizer (`exo/viz/topology_viz.py`): a plain
-`rich.live.Live` loop that rebuilds a renderable from the latest
+A plain `rich.live.Live` loop that rebuilds a renderable from the latest
 `ClusterSnapshot` and hands it to `Live.update()` — see `render.py` for what
 gets built. No placement, peer-resolution, or orchestration logic lives here;
 every control is a thin call into `ClusterPoller`'s wrappers over the
