@@ -5,10 +5,9 @@
 Run GGUF models across several Linux machines when no single box has enough
 memory to hold them.
 
-exo does this today, but GPU-accelerates only on macOS — its engine is MLX, so
-Linux falls back to CPU. Huddle fills that gap by orchestrating llama.cpp's RPC
-backend instead of porting MLX: cross-vendor by way of Vulkan, so NVIDIA, AMD,
-Intel and CPU-only nodes can share one cluster.
+Huddle GPU-accelerates on Linux by orchestrating llama.cpp's RPC backend:
+cross-vendor by way of Vulkan, so NVIDIA, AMD, Intel and CPU-only nodes can
+share one cluster.
 
 Huddle does not implement inference or model parallelism. llama.cpp already
 splits layers across networked `rpc-server` processes. Huddle decides the split,
@@ -87,10 +86,10 @@ unverified on hardware.
   systemd units
 - **v2** — peer discovery over mDNS
 - **v3** — capacity-aware placement (out-of-memory replanning, peer rejoin)
-  plus `huddle tui`, a terminal dashboard built with `rich` (modeled on exo's
-  own topology view) for watching and controlling the cluster, with GPU
-  utilization/temperature/power and generation speed. Demoed against a live
-  cluster on real hardware, including real GPU metrics and measured tok/s.
+  plus `huddle tui`, a terminal dashboard built with `rich` for watching and
+  controlling the cluster, with GPU utilization/temperature/power and
+  generation speed. Demoed against a live cluster on real hardware, including
+  real GPU metrics and measured tok/s.
 - **Model downloads** — search Hugging Face and pull a GGUF straight to a
   node's model directory, no manual `scp`/`hf download` required. Available
   both from `huddle tui` and from the web UI's Workspace page. Unit-tested

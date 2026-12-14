@@ -4,13 +4,11 @@ No I/O and no Rich `Live`/`Console` state here, so every function is testable
 by calling it and inspecting the result — the same reason `poller.py` has no
 Textual/Rich import. `app.py` is the only place that owns a terminal.
 
-Modeled on how exo's own terminal visualizer
-(`exo/viz/topology_viz.py`, using `rich.live.Live` and hand-built ASCII/
-Unicode layout) actually works, rather than a widget framework: build a
-renderable from the current state, hand it to `Live.update()`, done. Huddle's
-topology is always a single pipeline (head, then peers in RPC order) and
-never an arbitrary mesh, so nodes are drawn left to right in that order
-rather than exo's circular graph layout.
+Uses `rich.live.Live` and a hand-built ASCII/Unicode layout rather than a
+widget framework: build a renderable from the current state, hand it to
+`Live.update()`, done. Huddle's topology is always a single pipeline (head,
+then peers in RPC order) and never an arbitrary mesh, so nodes are drawn left
+to right in that order rather than as a circular graph.
 """
 
 from __future__ import annotations
@@ -119,8 +117,8 @@ def pipeline_line(snapshot: ClusterSnapshot) -> Text:
     """A left-to-right chain, e.g. `omarchy (25L) -- rpc --> maksood (34L)`.
 
     Deliberately linear, not a graph: Huddle only ever has one head plus N
-    peers in a fixed RPC order, so a mesh layout (exo's circular placement)
-    would draw a topology Huddle can never actually have.
+    peers in a fixed RPC order, so a mesh layout would draw a topology Huddle
+    can never actually have.
     """
     if snapshot.coordinator_error:
         return Text(snapshot.coordinator_error, style="yellow3")
@@ -222,8 +220,7 @@ def frame(
 
     A fixed-height log panel rather than "fill remaining space": simpler and
     more predictable than fighting Rich's `Layout` sizing for a
-    variable-height top section, and it's exactly what exo's own visualizer
-    does for its download/prompt panels (fixed `size=15`/`size=25`).
+    variable-height top section.
     """
     parts: list[RenderableType] = [banner(snapshot, config)]
     if snapshot is not None:
