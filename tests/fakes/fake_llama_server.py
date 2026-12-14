@@ -7,6 +7,8 @@ subset of upstream's interface Huddle actually depends on, and — the real poin
 line Huddle would have run.
 
 Controlled by environment variables:
+  LLAMA_API_KEY        llama-server's own: comma-separated API keys, checked on
+                       every route but /health and /v1/health, as upstream does
   HUDDLE_FAKE_ARGV     file to write the received argv to, as JSON
   HUDDLE_FAKE_DEVICES  newline-separated device lines for --list-devices
   HUDDLE_FAKE_DELAY    seconds to wait before binding, to exercise readiness
@@ -57,6 +59,14 @@ DEFAULT_DEVICES = (
 
 CHAT_REPLY = "huddle fake response"
 
+# tools/server/server-http.cpp at b10976: routes that need no API key.
+PUBLIC_PATHS = frozenset({"/health", "/v1/health"})
+
+
+def api_keys_from_env() -> tuple[str, ...]:
+    """Keys the way llama-server reads LLAMA_API_KEY: comma-separated, empties dropped."""
+    return tuple(key for key in os.environ.get("LLAMA_API_KEY", "").split(",") if key)
+
 
 def build_parser() -> argparse.ArgumentParser:
     """Accept the flag surface Huddle builds, so a wrong flag fails loudly."""
@@ -70,7 +80,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rpc")
     parser.add_argument("--tensor-split")
     parser.add_argument("--alias")
-    parser.add_argument("--api-key")
     parser.add_argument("--log-file")
     parser.add_argument("-lv", "--verbosity", type=int, default=3)
     parser.add_argument("--list-devices", action="store_true")
@@ -80,9 +89,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 class Handler(BaseHTTPRequestHandler):
     args: argparse.Namespace
+    api_keys: tuple[str, ...] = ()
 
     def log_message(self, *_: object) -> None:  # keep test output readable
         pass
+
+    def _authorized(self) -> bool:
+        """llama-server's key check: Bearer or X-Api-Key, with its 401 body."""
+        if not self.api_keys or self.path in PUBLIC_PATHS:
+            return True
+        given = self.headers.get("Authorization") or self.headers.get("X-Api-Key") or ""
+        if given.removeprefix("Bearer ") in self.api_keys:
+            return True
+        self._send(
+            401,
+            {"error": {"message": "Invalid API Key", "type": "authentication_error", "code": 401}},
+        )
+        return False
 
     def _send(self, code: int, payload: dict[str, object]) -> None:
         body = json.dumps(payload).encode()
@@ -93,6 +116,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:
+        if not self._authorized():
+            return
         if self.path == "/health":
             self._send(200, {"status": "ok"})
         elif self.path == "/props":
@@ -104,6 +129,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
 
     def do_POST(self) -> None:
+        if not self._authorized():
+            return
         if self.path not in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings"):
             self._send(404, {"error": "not found"})
             return
@@ -293,6 +320,7 @@ def main() -> int:
         return 1
 
     Handler.args = args
+    Handler.api_keys = api_keys_from_env()
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     if args.verbosity >= 5:
         # llama.cpp prints a fitting dry run and then the real load.

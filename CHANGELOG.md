@@ -28,8 +28,16 @@ web UI was driven in headless Chrome; none of it has run on GPU hardware.
   no longer reads a refused sudo as "no firewall", and refuses to open ports to
   a VPN tunnel address or a public network.
 - mDNS records with unusable ports or addresses are ignored.
+- `backend.api_key` reaches llama-server through its environment
+  (`LLAMA_API_KEY`), not its command line. Before, every local user could read
+  it with `ps`, and anyone on the network could read it from `/agent/backend`.
+  A `LLAMA_API_KEY` left in the environment Huddle starts from no longer
+  reaches llama-server. Unit-tested against the fakes, which now check the key
+  the way llama-server does.
 
 ### Fixed
+- Setting `backend.api_key` made every chat request fail with 401: Huddle
+  never sent the key to its own llama-server.
 - A stop that arrived during a model load was undone when the load finished:
   the model came straight back, counted as a crash, and in a handover between
   PCs two heads could end up running.

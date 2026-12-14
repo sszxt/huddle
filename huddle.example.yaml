@@ -40,7 +40,7 @@ backend:
   parallel: 1
   n_gpu_layers: all      # exact count, "auto", or "all"
   autostart: true        # start models.default at boot (if set)
-  api_key: null
+  api_key: null          # llama-server's own key; passed in its environment
   log_file: null         # full llama.cpp output on disk (--log-file)
   extra_args: []
 

@@ -14,6 +14,7 @@ from huddle.config import BackendConfig, RpcConfig
 from huddle.llamacpp import (
     LlamaCppError,
     build_llama_server_argv,
+    build_llama_server_env,
     build_rpc_server_argv,
     detect_out_of_memory,
     parse_devices,
@@ -83,6 +84,20 @@ def test_llama_server_argv_with_peers() -> None:
     assert argv[argv.index("--rpc") + 1] == "192.168.0.54:50052,192.168.0.55:50052"
     assert argv[argv.index("--tensor-split") + 1] == "0.7,0.3"
     assert argv[argv.index("--alias") + 1] == "qwen"
+
+
+def test_llama_server_argv_keeps_the_api_key_off_the_command_line() -> None:
+    """Every local user can read a command line, so the key goes in the environment."""
+    backend = BackendConfig(api_key="s3cret")
+    argv = build_llama_server_argv(SERVER_BINARY, backend, MODEL)
+    assert "--api-key" not in argv
+    assert not any("s3cret" in arg for arg in argv)
+    assert build_llama_server_env(backend) == {"LLAMA_API_KEY": "s3cret"}
+
+
+def test_llama_server_env_clears_a_key_inherited_from_the_shell() -> None:
+    """llama-server falls back to LLAMA_API_KEY, so no key must be set as empty."""
+    assert build_llama_server_env(BackendConfig()) == {"LLAMA_API_KEY": ""}
 
 
 def test_llama_server_argv_appends_extra_args_last() -> None:
