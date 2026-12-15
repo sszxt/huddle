@@ -9,6 +9,10 @@ told and nothing more.
 
 ## [Unreleased]
 
+### Added
+- Web UI screenshots in the README (`docs/img/`), taken against the fakes by
+  `scripts/ui-smoke/screenshots.mjs`.
+
 ## [0.3.0] - 2026-12-15
 
 Production-readiness pass (2026-12-01): see PRODUCTION_READINESS_REPORT.md for

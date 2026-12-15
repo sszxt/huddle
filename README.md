@@ -14,6 +14,15 @@ splits layers across networked `rpc-server` processes. Huddle decides the split,
 starts and supervises the processes, and puts an OpenAI- and
 Anthropic-compatible API in front.
 
+![The web UI's chat screen](docs/img/chat.png)
+
+![The Cluster page: one node, its CPU, memory and GPUs, and where the model's layers sit](docs/img/cluster.png)
+
+*Screenshots of the web UI running against the fake llama.cpp binaries used
+by the tests, in headless Chrome: the reply is the fake's fixed text, and the
+GPUs and layers are its synthetic inventory, not a real cluster. The address
+is masked. Retake them with `scripts/ui-smoke/screenshots.mjs`.*
+
 ## Install
 
 Run this on every Linux PC that should share its GPU:
