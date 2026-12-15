@@ -36,6 +36,8 @@ web UI was driven in headless Chrome; none of it has run on GPU hardware.
   the way llama-server does.
 
 ### Fixed
+- `"stream": true` sent to `/v1/embeddings`, which never streams, came back
+  labelled `text/event-stream` around a plain JSON body.
 - Setting `backend.api_key` made every chat request fail with 401: Huddle
   never sent the key to its own llama-server.
 - A stop that arrived during a model load was undone when the load finished:
@@ -84,6 +86,14 @@ web UI was driven in headless Chrome; none of it has run on GPU hardware.
   actions unreachable by keyboard.
 
 ### Added
+- The API passes on llama-server's OpenAI Responses (`/v1/responses`),
+  Anthropic Messages (`/v1/messages`) and rerank (`/v1/rerank`) routes, and
+  its token counts (`/v1/chat/completions/input_tokens`,
+  `/v1/responses/input_tokens`, `/v1/messages/count_tokens`), with streams
+  passed through unbuffered and every route answering from any PC. A stream
+  cut off mid-reply ends with the error event its format uses. `api.api_key`
+  is also accepted in `x-api-key`, as Anthropic's SDKs send it. Unit-tested
+  against the fakes; not yet run against a real llama-server.
 - `~/.config/huddle/huddle.env`, loaded by the service if present, and
   `.env.example` listing the variables Huddle reads (`HF_TOKEN`, `HUDDLE_*`).
 - `docs/DEPLOYMENT.md`; `PRODUCTION_READINESS_REPORT.md`.

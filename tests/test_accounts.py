@@ -19,6 +19,7 @@ import pytest
 
 from huddle.accounts.passwords import hash_password, verify_password
 from huddle.accounts.store import AccountStore
+from huddle.api.app import PROXIED_POST_PATHS
 from huddle.app import create_app
 from huddle.config import HuddleConfig
 
@@ -412,6 +413,11 @@ async def test_a_signed_in_user_needs_no_api_key(config: HuddleConfig) -> None:
         assert (await admin.get("/v1/models")).status_code == 503
         keyed = await stranger.get("/v1/models", headers={"authorization": "Bearer s3cret"})
         assert keyed.status_code == 503
+
+        for path in PROXIED_POST_PATHS:
+            assert (await stranger.post(path, json={})).status_code == 401, path
+            assert (await pending.post(path, json={})).status_code == 401, path
+            assert (await admin.post(path, json={})).status_code == 503, path
 
 
 async def test_accounts_can_be_turned_off(config: HuddleConfig) -> None:

@@ -1,6 +1,6 @@
-"""The public OpenAI-compatible API.
+"""The public OpenAI- and Anthropic-compatible API.
 
-llama-server already speaks OpenAI, so this is mostly a proxy. It exists rather
+llama-server already speaks both, so this is mostly a proxy. It exists rather
 than exposing llama-server directly because Huddle owns auth, cluster status and
 model switching — a model change restarts the backend, and callers should never
 see that.
@@ -12,9 +12,10 @@ both hops keeps a stream a stream.
 
 from __future__ import annotations
 
+import hmac
 import json
-from collections.abc import AsyncIterator
-from typing import Any
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any, Literal
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -28,7 +29,25 @@ from huddle.coordinator.service import FORWARDED_HEADER, ClusterService
 # minutes, and in a cluster the first request also waits on weight streaming.
 PROXY_TIMEOUT = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
 
-PROXIED_POST_PATHS = ("/v1/chat/completions", "/v1/completions", "/v1/embeddings")
+# How a route's event stream is framed, which decides how one cut off
+# mid-reply has to end: "openai" is data lines closed by [DONE]; "responses"
+# and "anthropic" are named events with no terminator.
+StreamFormat = Literal["openai", "responses", "anthropic"]
+
+# The POST routes passed on to llama-server (tools/server/server.cpp at
+# b10976), with the stream format of those that can stream. The rest answer in
+# one piece even when asked to stream.
+PROXIED_POST_PATHS: dict[str, StreamFormat | None] = {
+    "/v1/chat/completions": "openai",
+    "/v1/completions": "openai",
+    "/v1/responses": "responses",
+    "/v1/messages": "anthropic",
+    "/v1/embeddings": None,
+    "/v1/rerank": None,
+    "/v1/chat/completions/input_tokens": None,
+    "/v1/responses/input_tokens": None,
+    "/v1/messages/count_tokens": None,
+}
 
 # How soon a caller should try again while the cluster is bringing a model back.
 RETRY_AFTER_SECONDS = 5
@@ -71,18 +90,36 @@ async def proxy_error_response(request: Request, exc: Exception) -> JSONResponse
     )
 
 
-def _stream_error(exc: Exception) -> bytes:
+def _stream_error(exc: Exception, stream_format: StreamFormat) -> bytes:
     """The tail of an event stream whose upstream died after it had started.
 
     The 200 and some tokens have already reached the caller, so a status code
-    is no longer possible. An error event and a terminator are: without them
-    the stream just stops, and a client cannot tell a finished reply from a
-    cut-off one.
+    is no longer possible. An error event is: without one the stream just
+    stops, and a client cannot tell a finished reply from a cut-off one. The
+    OpenAI formats end as llama-server ends its own failed streams
+    (server-context.cpp at b10976), [DONE] only where it sends one; Anthropic's
+    uses its `event: error` line with Anthropic's documented body, which is
+    what that format's SDKs parse.
     """
     message = f"the model server stopped responding mid-reply ({type(exc).__name__})"
-    event = {"error": {"message": message, "type": "server_error", "code": "upstream_lost"}}
-    # The blank line first closes any event the upstream was part-way through.
-    return f"\n\ndata: {json.dumps(event)}\n\ndata: [DONE]\n\n".encode()
+    # The leading blank line closes any event the upstream was part-way through.
+    if stream_format == "anthropic":
+        event = {"type": "error", "error": {"type": "api_error", "message": message}}
+        return f"\n\nevent: error\ndata: {json.dumps(event)}\n\n".encode()
+    error = {"error": {"message": message, "type": "server_error", "code": "upstream_lost"}}
+    tail = f"\n\ndata: {json.dumps(error)}\n\n"
+    if stream_format == "openai":
+        tail += "data: [DONE]\n\n"
+    return tail.encode()
+
+
+def _key_matches(request: Request, expected: str) -> bool:
+    """The key as a bearer token, or in ``x-api-key`` as Anthropic's SDKs send
+    it. llama-server accepts both."""
+    given = request.headers.get("x-api-key", "")
+    return bearer_matches(request, expected) or hmac.compare_digest(
+        given.encode(), expected.encode()
+    )
 
 
 def make_client() -> httpx.AsyncClient:
@@ -100,7 +137,7 @@ def build_router(
     async def check_auth(request: Request) -> None:
         """The API key, when one is set; a signed-in web UI user counts too."""
         expected = service.config.api.api_key
-        if not expected or bearer_matches(request, expected):
+        if not expected or _key_matches(request, expected):
             return
         if accounts is not None:
             user = await accounts.user(request)
@@ -256,19 +293,23 @@ def build_router(
             media_type=upstream.headers.get("content-type", "application/json"),
         )
 
-    @router.post("/v1/chat/completions")
-    async def chat_completions(request: Request) -> Response:
-        return await _proxy(request, "/v1/chat/completions")
+    def proxy_route(
+        path: str, stream_format: StreamFormat | None
+    ) -> Callable[[Request], Awaitable[Response]]:
+        async def forward(request: Request) -> Response:
+            return await _proxy(request, path, stream_format)
 
-    @router.post("/v1/completions")
-    async def completions(request: Request) -> Response:
-        return await _proxy(request, "/v1/completions")
+        return forward
 
-    @router.post("/v1/embeddings")
-    async def embeddings(request: Request) -> Response:
-        return await _proxy(request, "/v1/embeddings")
+    for path, stream_format in PROXIED_POST_PATHS.items():
+        router.add_api_route(
+            path,
+            proxy_route(path, stream_format),
+            methods=["POST"],
+            name=path.removeprefix("/v1/").replace("/", "_"),
+        )
 
-    async def _proxy(request: Request, path: str) -> Response:
+    async def _proxy(request: Request, path: str, stream_format: StreamFormat | None) -> Response:
         await check_auth(request)
         base, headers = target(request)
 
@@ -280,7 +321,7 @@ def build_router(
             raise HTTPException(status_code=400, detail="the request body must be a JSON object")
 
         url = f"{base}{path}"
-        if not payload.get("stream"):
+        if stream_format is None or not payload.get("stream"):
             try:
                 upstream = await client.post(url, json=payload, headers=headers)
             except httpx.HTTPError as exc:
@@ -308,7 +349,7 @@ def build_router(
             raise upstream_failure(exc) from exc
 
         return StreamingResponse(
-            _forward_stream(upstream_response),
+            _forward_stream(upstream_response, stream_format),
             status_code=upstream_response.status_code,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -317,7 +358,9 @@ def build_router(
     return router
 
 
-async def _forward_stream(upstream: httpx.Response) -> AsyncIterator[bytes]:
+async def _forward_stream(
+    upstream: httpx.Response, stream_format: StreamFormat
+) -> AsyncIterator[bytes]:
     """Relay SSE chunks as they arrive.
 
     ``aiter_raw`` yields whatever has arrived rather than waiting for whole
@@ -327,6 +370,6 @@ async def _forward_stream(upstream: httpx.Response) -> AsyncIterator[bytes]:
         async for chunk in upstream.aiter_raw():
             yield chunk
     except httpx.HTTPError as exc:
-        yield _stream_error(exc)
+        yield _stream_error(exc, stream_format)
     finally:
         await upstream.aclose()

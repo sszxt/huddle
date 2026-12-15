@@ -7,10 +7,13 @@ proxy → a real child process on a real port.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from typing import Any
 
 import httpx
 import pytest
 
+from huddle.api.app import PROXIED_POST_PATHS
 from huddle.app import create_app
 from huddle.config import HuddleConfig
 from tests.conftest import wait_until_running
@@ -153,12 +156,122 @@ async def test_503_when_backend_is_not_running(huddle_config: HuddleConfig) -> N
             assert "not running" in response.json()["detail"]
 
 
-@pytest.mark.parametrize("path", ["/v1/completions", "/v1/embeddings"])
-async def test_other_openai_routes_round_trip(client: httpx.AsyncClient, path: str) -> None:
-    """Both routes must reach the backend and return its real response."""
-    response = await client.post(path, json={"model": "tiny", "prompt": "hi", "input": "hi"})
+MESSAGES_BODY = {"model": "tiny", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
+RESPONSES_BODY = {"model": "tiny", "input": "hi there"}
+
+# One request per proxied route, and a field of llama-server's reply that only
+# that route sends, so a route wired to the wrong upstream path fails.
+ROUTE_CASES: dict[str, tuple[dict[str, Any], str, Any]] = {
+    "/v1/completions": ({"model": "tiny", "prompt": "hi"}, "object", "chat.completion"),
+    "/v1/embeddings": ({"model": "tiny", "input": "hi"}, "object", "list"),
+    "/v1/responses": (RESPONSES_BODY, "object", "response"),
+    "/v1/messages": (MESSAGES_BODY, "type", "message"),
+    "/v1/rerank": (
+        {"model": "tiny", "query": "a cat", "documents": ["a dog", "a cat"]},
+        "results",
+        [{"index": 1, "relevance_score": 1.0}, {"index": 0, "relevance_score": 0.5}],
+    ),
+    "/v1/chat/completions/input_tokens": (CHAT_BODY, "object", "response.input_tokens"),
+    "/v1/responses/input_tokens": (RESPONSES_BODY, "object", "response.input_tokens"),
+    "/v1/messages/count_tokens": (MESSAGES_BODY, "input_tokens", 2),
+}
+
+
+@pytest.mark.parametrize("path", ROUTE_CASES)
+async def test_every_proxied_route_reaches_its_own_upstream_route(
+    client: httpx.AsyncClient, path: str
+) -> None:
+    body, field, expected = ROUTE_CASES[path]
+    response = await client.post(path, json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()[field] == expected
+
+
+def test_the_route_cases_cover_every_proxied_route() -> None:
+    assert set(ROUTE_CASES) | {"/v1/chat/completions"} == set(PROXIED_POST_PATHS)
+
+
+async def read_events(response: httpx.Response) -> list[tuple[str | None, str]]:
+    """(event name, data) pairs, in the order they arrived."""
+    events: list[tuple[str | None, str]] = []
+    name: str | None = None
+    async for line in response.aiter_lines():
+        if line.startswith("event: "):
+            name = line.removeprefix("event: ")
+        elif line.startswith("data: "):
+            events.append((name, line.removeprefix("data: ")))
+            name = None
+    return events
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "delta_event", "text_of", "last_event"),
+    [
+        (
+            "/v1/responses",
+            RESPONSES_BODY,
+            "response.output_text.delta",
+            lambda data: data["delta"],
+            "response.completed",
+        ),
+        (
+            "/v1/messages",
+            MESSAGES_BODY,
+            "content_block_delta",
+            lambda data: data["delta"]["text"],
+            "message_stop",
+        ),
+    ],
+    ids=["responses", "messages"],
+)
+async def test_responses_and_messages_stream_their_named_events(
+    client: httpx.AsyncClient,
+    path: str,
+    body: dict[str, Any],
+    delta_event: str,
+    text_of: Callable[[dict[str, Any]], str],
+    last_event: str,
+) -> None:
+    async with client.stream("POST", path, json={**body, "stream": True}) as response:
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        events = await read_events(response)
+
+    deltas = [text_of(json.loads(data)) for name, data in events if name == delta_event]
+    assert "".join(deltas).strip() == "huddle fake response"
+    assert len(deltas) > 1, "streaming collapsed into a single chunk"
+    assert events[-1][0] == last_event
+    assert all(name for name, _ in events), "every event keeps its event: line"
+
+
+async def test_a_route_that_cannot_stream_answers_in_one_piece(client: httpx.AsyncClient) -> None:
+    """Asking to stream from one is not a reason to label JSON an event stream."""
+    response = await client.post("/v1/embeddings", json={"input": "hi", "stream": True})
     assert response.status_code == 200
-    assert response.json()
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json()["object"] == "list"
+
+
+async def test_anthropic_clients_can_send_the_key_as_x_api_key(
+    huddle_config: HuddleConfig,
+) -> None:
+    """Anthropic's SDKs send the key in x-api-key rather than as a bearer token."""
+    huddle_config.api.api_key = "s3cret"
+    app = create_app(huddle_config)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://huddle.test") as http:
+            await wait_until_running(http)
+            assert (await http.post("/v1/messages", json=MESSAGES_BODY)).status_code == 401
+            wrong = await http.post(
+                "/v1/messages", json=MESSAGES_BODY, headers={"x-api-key": "guess"}
+            )
+            assert wrong.status_code == 401
+            keyed = await http.post(
+                "/v1/messages", json=MESSAGES_BODY, headers={"x-api-key": "s3cret"}
+            )
+            assert keyed.status_code == 200
+            assert keyed.json()["content"][0]["text"] == "huddle fake response"
 
 
 async def test_health_reports_degraded_when_the_head_dies(
