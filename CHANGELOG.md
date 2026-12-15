@@ -9,6 +9,10 @@ told and nothing more.
 
 ## [Unreleased]
 
+### Added
+- Web UI screenshots in the README (`docs/img/`), taken against the fakes by
+  `scripts/ui-smoke/screenshots.mjs`.
+
 Production-readiness pass (2026-12-01): see PRODUCTION_READINESS_REPORT.md for
 every finding and its test. All of it is unit-tested against the fakes and the
 web UI was driven in headless Chrome; none of it has run on GPU hardware.
