@@ -9,6 +9,11 @@ told and nothing more.
 
 ## [Unreleased]
 
+### Changed
+- `install.sh` installs the latest GitHub release instead of `main`, and stops
+  with an explanation if it cannot look the release up. `HUDDLE_REF=main`
+  installs unreleased code. Unit-tested against stand-ins for `uv` and `curl`.
+
 Production-readiness pass (2026-12-01): see PRODUCTION_READINESS_REPORT.md for
 every finding and its test. All of it is unit-tested against the fakes and the
 web UI was driven in headless Chrome; none of it has run on GPU hardware.

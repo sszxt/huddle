@@ -46,12 +46,14 @@ On every PC:
 curl -fsSL https://raw.githubusercontent.com/sszxt/huddle/main/install.sh | sh
 ```
 
-To pin a version, so PCs installed on different days match, pass a tag or
-commit as `HUDDLE_REF` (no release tags are published yet; until there are,
-use a commit hash from the repository and the same one on every PC):
+It installs the latest GitHub release, not `main`, and says which tag it chose.
+If that lookup fails (GitHub unreachable or rate-limited) it stops and says so
+rather than installing something else. To pin a version, so PCs installed on
+different days match, pass the tag as `HUDDLE_REF`, the same one on every PC;
+`HUDDLE_REF=main` installs unreleased code:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sszxt/huddle/main/install.sh | HUDDLE_REF=<commit> sh
+curl -fsSL https://raw.githubusercontent.com/sszxt/huddle/main/install.sh | HUDDLE_REF=v0.3.0 sh
 ```
 
 The installer:
@@ -127,7 +129,8 @@ Settings worth knowing:
 
 ## 4. Upgrading
 
-Re-run the install command on **every** PC, with the same `HUDDLE_REF`. The
+Re-run the install command on **every** PC, with the same `HUDDLE_REF` (or at
+the same time, so each finds the same latest release). The
 llama.cpp pin travels with Huddle, and the RPC handshake refuses a peer built
 from a different llama.cpp, so a cluster with mixed versions loses the PCs
 that differ (`huddle doctor` names them).
