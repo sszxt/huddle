@@ -120,3 +120,69 @@ def test_the_shipped_constraints_match_the_lock() -> None:
     for requirement in pinned:
         name, version = requirement.split("==")
         assert f'name = "{name}"\nversion = "{version}"' in lock, requirement
+
+
+RELEASE_JSON = '{\n  "url": "x",\n  "tag_name": "v9.9.9",\n  "name": "9.9.9"\n}\n'
+
+
+def fake_github(sandbox: dict[str, Path], *, releases: str | None) -> None:
+    """A curl that answers the releases API with ``releases`` (or fails) and
+    serves constraints.txt, recording every URL it was asked for."""
+    stub(
+        sandbox["bin"] / "curl",
+        f'echo "curl $*" >> "{sandbox["tmp"]}/curl.log"\n'
+        'out=""; prev=""; for a in "$@"; do [ "$prev" = -o ] && out="$a"; prev="$a"; done\n'
+        'case "$*" in\n'
+        "  *api.github.test*)\n"
+        + (f"    printf '%s' '{releases}'\n" if releases is not None else "    exit 22\n")
+        + "    ;;\n"
+        f'  *) cp "{REPO}/constraints.txt" "$out" ;;\n'
+        "esac\n",
+    )
+
+
+def installed_from(sandbox: dict[str, Path]) -> str:
+    return next(call for call in calls(sandbox) if call.startswith("uv tool install")).split()[-1]
+
+
+def test_a_plain_install_takes_the_latest_release_not_main(sandbox: dict[str, Path]) -> None:
+    fake_github(sandbox, releases=RELEASE_JSON)
+    result = run_installer(
+        sandbox, HUDDLE_SOURCE="", HUDDLE_RELEASES_URL="https://api.github.test/latest"
+    )
+    assert result.returncode == 0, result.stderr
+    assert installed_from(sandbox).endswith("/archive/v9.9.9.tar.gz")
+    assert "latest release, v9.9.9" in result.stdout
+    # The same tag picks the constraints, so the dependencies match the code.
+    assert "/huddle/v9.9.9/constraints.txt" in (sandbox["tmp"] / "curl.log").read_text()
+
+
+def test_an_explicit_ref_skips_the_lookup(sandbox: dict[str, Path]) -> None:
+    fake_github(sandbox, releases=RELEASE_JSON)
+    result = run_installer(
+        sandbox,
+        HUDDLE_SOURCE="",
+        HUDDLE_REF="main",
+        HUDDLE_RELEASES_URL="https://api.github.test/latest",
+    )
+    assert result.returncode == 0, result.stderr
+    assert installed_from(sandbox).endswith("/archive/main.tar.gz")
+    assert "api.github.test" not in (sandbox["tmp"] / "curl.log").read_text()
+
+
+@pytest.mark.parametrize(
+    "releases",
+    [None, "{}", '{"tag_name": ""}', '{"tag_name": "v1; rm -rf ~"}'],
+    ids=["unreachable", "no-release", "empty-tag", "unsafe-tag"],
+)
+def test_a_failed_lookup_stops_instead_of_installing_main(
+    sandbox: dict[str, Path], releases: str | None
+) -> None:
+    fake_github(sandbox, releases=releases)
+    result = run_installer(
+        sandbox, HUDDLE_SOURCE="", HUDDLE_RELEASES_URL="https://api.github.test/latest"
+    )
+    assert result.returncode != 0
+    assert "could not find the latest Huddle release" in result.stderr
+    assert "HUDDLE_REF" in result.stderr
+    assert not sandbox["log"].exists(), "nothing was installed"
