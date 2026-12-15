@@ -1,6 +1,6 @@
 # Production readiness report
 
-Huddle 0.2.0 + unreleased changes, audited and hardened on 2026-12-01.
+Huddle 0.2.0 + the changes released as 0.3.0, audited and hardened on 2026-12-01.
 
 ## Verdict
 
