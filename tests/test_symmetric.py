@@ -28,6 +28,7 @@ from huddle.coordinator.service import FORWARDED_HEADER
 from huddle.state import StateStore
 from tests.fakes.gguf_builder import write_gguf
 from tests.fakes.memory_lan import LanHub
+from tests.test_api import MESSAGES_BODY, RESPONSES_BODY, ROUTE_CASES, read_events
 
 CHAT = {"model": "tiny", "messages": [{"role": "user", "content": "hi"}]}
 # A GPU too small for the whole test model, so a second node is really needed.
@@ -236,6 +237,38 @@ async def test_chat_from_the_other_node_still_streams(make_node: NodeFactory) ->
         deltas = [json.loads(c)["choices"][0]["delta"]["content"] for c in chunks[:-1]]
         assert "".join(deltas).strip() == "huddle fake response"
         assert len(deltas) > 1, "passing through a second node must not buffer the stream"
+
+
+async def test_every_route_answers_from_the_other_node(make_node: NodeFactory) -> None:
+    """Every route takes the same way to the head, and so does the key: beta
+    checks it however the caller sent it, then passes it on as its own."""
+    hub = LanHub()
+    keyed = {"api": {"api_key": "s3cret"}}
+    key = {"x-api-key": "s3cret"}
+    async with make_node(hub, "alpha", **keyed) as a, make_node(hub, "beta", **keyed) as b:
+        await until(lambda: sees(a, b) and sees(b, a))
+        await load(a)
+        await until(lambda: sees_serving(b), what="beta to see a head that is serving")
+
+        for path, (body, field, expected) in ROUTE_CASES.items():
+            response = await b.http.post(path, json=body, headers=key)
+            assert response.status_code == 200, (path, response.text)
+            assert response.json()[field] == expected, path
+        assert (await b.http.post("/v1/messages", json=MESSAGES_BODY)).status_code == 401
+
+        streams: list[tuple[str, dict[str, Any], str]] = [
+            ("/v1/responses", RESPONSES_BODY, "response.completed"),
+            ("/v1/messages", MESSAGES_BODY, "message_stop"),
+        ]
+        for path, request, last in streams:
+            async with b.http.stream(
+                "POST", path, json={**request, "stream": True}, headers=key
+            ) as response:
+                assert response.status_code == 200, path
+                assert response.headers["content-type"].startswith("text/event-stream")
+                events = await read_events(response)
+            assert events[-1][0] == last, path
+            assert len(events) > 3, f"{path}: events went missing on the second hop"
 
 
 async def test_a_forwarded_request_is_never_forwarded_again(make_node: NodeFactory) -> None:

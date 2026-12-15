@@ -39,6 +39,7 @@ import os
 import struct
 import sys
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -131,7 +132,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self._authorized():
             return
-        if self.path not in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings"):
+        reply = POST_ROUTES.get(self.path)
+        if reply is None:
             self._send(404, {"error": "not found"})
             return
 
@@ -143,52 +145,224 @@ class Handler(BaseHTTPRequestHandler):
             self._send(400, {"error": "invalid json"})
             return
 
-        if self.path == "/v1/embeddings":
-            self._send(
-                200,
-                {
-                    "object": "list",
-                    "model": request.get("model", "fake-model"),
-                    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3]}],
-                },
-            )
-        elif request.get("stream"):
-            self._stream_reply(request)
+        events = STREAMS.get(self.path)
+        if events is not None and request.get("stream"):
+            self._stream(events(request))
         else:
-            self._send(
-                200,
-                {
-                    "id": "chatcmpl-fake",
-                    "object": "chat.completion",
-                    "model": request.get("model", "fake-model"),
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {"role": "assistant", "content": CHAT_REPLY},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                },
-            )
+            self._send(200, reply(request))
 
-    def _stream_reply(self, request: dict[str, object]) -> None:
-        """Emit SSE chunks, so proxy buffering bugs surface in tests."""
+    def _stream(self, events: list[tuple[str | None, object]]) -> None:
+        """Emit SSE events one write at a time, so proxy buffering bugs surface
+        in tests. An event with a name gets an ``event:`` line, as upstream's
+        Responses and Anthropic streams do."""
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
-        model = request.get("model", "fake-model")
-        for token in CHAT_REPLY.split():
-            chunk = {
+        for name, data in events:
+            line = data if isinstance(data, str) else json.dumps(data)
+            prefix = f"event: {name}\n" if name else ""
+            self.wfile.write(f"{prefix}data: {line}\n\n".encode())
+            self.wfile.flush()
+
+
+# Reply shapes follow llama-server at b10976 (tools/server/server-task.cpp,
+# server-common.cpp), trimmed to the fields a client checks first.
+Request = dict[str, object]
+Event = tuple[str | None, object]
+
+
+def model_of(request: Request) -> object:
+    return request.get("model", "fake-model")
+
+
+def count_tokens(value: object) -> int:
+    """A stand-in tokenizer: one token per word of every string in the request."""
+    if isinstance(value, str):
+        return len(value.split())
+    if isinstance(value, list):
+        return sum(count_tokens(item) for item in value)
+    if isinstance(value, dict):
+        return sum(count_tokens(item) for key, item in value.items() if key != "model")
+    return 0
+
+
+def chat_reply(request: Request) -> dict[str, object]:
+    return {
+        "id": "chatcmpl-fake",
+        "object": "chat.completion",
+        "model": model_of(request),
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": CHAT_REPLY},
+                "finish_reason": "stop",
+            }
+        ],
+    }
+
+
+def chat_stream(request: Request) -> list[Event]:
+    events: list[Event] = [
+        (
+            None,
+            {
                 "id": "chatcmpl-fake",
                 "object": "chat.completion.chunk",
-                "model": model,
+                "model": model_of(request),
                 "choices": [{"index": 0, "delta": {"content": token + " "}}],
+            },
+        )
+        for token in CHAT_REPLY.split()
+    ]
+    return [*events, (None, "[DONE]")]
+
+
+def embeddings_reply(request: Request) -> dict[str, object]:
+    return {
+        "object": "list",
+        "model": model_of(request),
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3]}],
+    }
+
+
+def responses_reply(request: Request) -> dict[str, object]:
+    return {
+        "id": "resp_fake",
+        "object": "response",
+        "model": model_of(request),
+        "status": "completed",
+        "output": [
+            {
+                "id": "msg_fake",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "annotations": [], "text": CHAT_REPLY}],
             }
-            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
-            self.wfile.flush()
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
+        ],
+    }
+
+
+def responses_stream(request: Request) -> list[Event]:
+    """Named events, and no [DONE]: upstream ends this stream by closing it."""
+    created = {"id": "resp_fake", "object": "response", "status": "in_progress"}
+    deltas: list[Event] = [
+        (
+            "response.output_text.delta",
+            {"type": "response.output_text.delta", "item_id": "msg_fake", "delta": token + " "},
+        )
+        for token in CHAT_REPLY.split()
+    ]
+    return [
+        ("response.created", {"type": "response.created", "response": created}),
+        *deltas,
+        (
+            "response.completed",
+            {"type": "response.completed", "response": responses_reply(request)},
+        ),
+    ]
+
+
+def messages_reply(request: Request) -> dict[str, object]:
+    return {
+        "id": "msg_fake",
+        "type": "message",
+        "role": "assistant",
+        "model": model_of(request),
+        "content": [{"type": "text", "text": CHAT_REPLY}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": count_tokens(request.get("messages")), "output_tokens": 3},
+    }
+
+
+def messages_stream(request: Request) -> list[Event]:
+    """Anthropic's event sequence; like Responses, it has no [DONE]."""
+    message = {**messages_reply(request), "content": [], "stop_reason": None}
+    deltas: list[Event] = [
+        (
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": token + " "},
+            },
+        )
+        for token in CHAT_REPLY.split()
+    ]
+    return [
+        ("message_start", {"type": "message_start", "message": message}),
+        (
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
+        ),
+        *deltas,
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        (
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 3},
+            },
+        ),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+
+
+def input_tokens_reply(request: Request) -> dict[str, object]:
+    # Upstream labels both OpenAI counts "response.input_tokens", chat included.
+    return {"object": "response.input_tokens", "input_tokens": count_tokens(request)}
+
+
+def count_tokens_reply(request: Request) -> dict[str, object]:
+    return {"input_tokens": count_tokens(request)}
+
+
+def rerank_reply(request: Request) -> dict[str, object]:
+    """Scores are the share of query words in each document, best first."""
+    query = set(str(request.get("query", "")).lower().split())
+    documents = request.get("documents")
+    texts = [str(d) for d in documents] if isinstance(documents, list) else []
+    scores = [
+        len(query & set(text.lower().split())) / len(query) if query else 0.0 for text in texts
+    ]
+    ranked = sorted(range(len(texts)), key=lambda i: scores[i], reverse=True)
+    top_n = request.get("top_n")
+    if isinstance(top_n, int):
+        ranked = ranked[:top_n]
+    tokens = count_tokens(request.get("query")) + count_tokens(texts)
+    return {
+        "model": model_of(request),
+        "object": "list",
+        "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
+        "results": [{"index": i, "relevance_score": scores[i]} for i in ranked],
+    }
+
+
+POST_ROUTES: dict[str, Callable[[Request], dict[str, object]]] = {
+    "/v1/chat/completions": chat_reply,
+    "/v1/completions": chat_reply,
+    "/v1/embeddings": embeddings_reply,
+    "/v1/responses": responses_reply,
+    "/v1/messages": messages_reply,
+    "/v1/rerank": rerank_reply,
+    "/v1/chat/completions/input_tokens": input_tokens_reply,
+    "/v1/responses/input_tokens": input_tokens_reply,
+    "/v1/messages/count_tokens": count_tokens_reply,
+}
+
+STREAMS: dict[str, Callable[[Request], list[Event]]] = {
+    "/v1/chat/completions": chat_stream,
+    "/v1/completions": chat_stream,
+    "/v1/responses": responses_stream,
+    "/v1/messages": messages_stream,
+}
 
 
 def emit(args: argparse.Namespace, line: str) -> None:

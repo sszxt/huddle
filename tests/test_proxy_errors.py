@@ -18,6 +18,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from huddle.api.app import PROXIED_POST_PATHS
 from huddle.app import create_app
 from huddle.config import HuddleConfig
 from huddle.coordinator.service import ClusterStatus
@@ -108,7 +109,7 @@ async def test_a_timeout_is_a_504(
     ],
     ids=lambda e: type(e).__name__,
 )
-@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/completions", "/v1/embeddings"])
+@pytest.mark.parametrize("path", list(PROXIED_POST_PATHS))
 async def test_no_transport_error_becomes_a_500(
     huddle_config: HuddleConfig,
     monkeypatch: pytest.MonkeyPatch,
@@ -179,6 +180,76 @@ async def test_a_stream_that_dies_ends_with_an_error_event_and_done(
     error = json.loads(events[-2])["error"]
     assert error["code"] == "upstream_lost"
     assert error["type"] == "server_error"
+
+
+class NamedEventsThenDies(httpx.AsyncByteStream):
+    """One named event, then half of the next, then the connection drops."""
+
+    def __init__(self, first: bytes) -> None:
+        self.first = first
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.first
+        yield b"event: partial\ndata: {"
+        raise httpx.ReadError("connection reset by peer")
+
+
+async def stream_until_cut_off(
+    config: HuddleConfig, monkeypatch: pytest.MonkeyPatch, path: str, first: bytes
+) -> list[tuple[str | None, str]]:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, stream=NamedEventsThenDies(first)
+        )
+
+    events: list[tuple[str | None, str]] = []
+    name: str | None = None
+    body = {"model": "tiny", "input": "hi", "messages": [], "stream": True}
+    async with (
+        running_app(config, monkeypatch, handler) as (_, http),
+        http.stream("POST", path, json=body) as response,
+    ):
+        assert response.status_code == 200
+        # Blank lines end events, so the half-sent one must not swallow ours.
+        async for line in response.aiter_lines():
+            if not line:
+                name = None
+            elif line.startswith("event: "):
+                name = line.removeprefix("event: ")
+            elif line.startswith("data: "):
+                events.append((name, line.removeprefix("data: ")))
+    return events
+
+
+async def test_a_cut_off_anthropic_stream_ends_with_anthropics_error_event(
+    huddle_config: HuddleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = b'event: message_start\ndata: {"type":"message_start"}\n\n'
+    events = await stream_until_cut_off(huddle_config, monkeypatch, "/v1/messages", first)
+
+    assert events[0][0] == "message_start"
+    name, data = events[-1]
+    assert name == "error"
+    error = json.loads(data)
+    assert error["type"] == "error"
+    assert error["error"]["type"] == "api_error"
+    assert "mid-reply" in error["error"]["message"]
+    assert all(data != "[DONE]" for _, data in events), "Anthropic streams have no [DONE]"
+
+
+async def test_a_cut_off_responses_stream_ends_the_way_llama_server_ends_one(
+    huddle_config: HuddleConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unnamed data event carrying "error", which the OpenAI SDKs raise on,
+    and no [DONE]: upstream never sends one on this route."""
+    first = b'event: response.created\ndata: {"type":"response.created"}\n\n'
+    events = await stream_until_cut_off(huddle_config, monkeypatch, "/v1/responses", first)
+
+    assert events[0][0] == "response.created"
+    name, data = events[-1]
+    assert name is None
+    assert json.loads(data)["error"]["code"] == "upstream_lost"
+    assert all(data != "[DONE]" for _, data in events)
 
 
 async def test_an_upstream_error_status_still_passes_through_untouched(

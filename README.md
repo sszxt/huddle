@@ -11,7 +11,8 @@ share one cluster.
 
 Huddle does not implement inference or model parallelism. llama.cpp already
 splits layers across networked `rpc-server` processes. Huddle decides the split,
-starts and supervises the processes, and puts an OpenAI-compatible API in front.
+starts and supervises the processes, and puts an OpenAI- and
+Anthropic-compatible API in front.
 
 ## Install
 
@@ -155,6 +156,28 @@ The service also loads `~/.config/huddle/huddle.env` if it exists:
 `.env.example` lists the variables Huddle reads, such as `HF_TOKEN` for gated
 model downloads.
 
+## API
+
+Every PC serves the API on port 8000 and passes requests to the one running
+the model, so a client can point at any of them. The routes are llama-server's
+own: Huddle passes requests and replies on without translating them, and
+streams arrive as they are generated.
+
+| Route | Format |
+|---|---|
+| `POST /v1/chat/completions`, `/v1/completions` | OpenAI Chat Completions, legacy Completions |
+| `POST /v1/responses` | OpenAI Responses |
+| `POST /v1/messages` | Anthropic Messages |
+| `POST /v1/embeddings`, `/v1/rerank` | embeddings and reranking, for models that support them |
+| `POST /v1/chat/completions/input_tokens`, `/v1/responses/input_tokens`, `/v1/messages/count_tokens` | token counts |
+| `GET /v1/models` | the loaded model |
+
+So the OpenAI SDKs take `base_url="http://<pc>:8000/v1"` and the Anthropic
+SDKs `base_url="http://<pc>:8000"`. With `api.api_key` set, send it as a
+bearer token or in `x-api-key`. These routes are unit-tested against fake
+llama.cpp binaries; the Responses, Messages and rerank routes have not yet
+been run against a real llama-server.
+
 ## Development
 
 ```sh
@@ -188,7 +211,7 @@ open network. Use Huddle on a home or lab network you control, never on public
 or guest Wi-Fi. The installer opens the ports to the local subnet only; bind
 `api.host: 127.0.0.1` to keep a PC from lending its GPU or serving its UI to
 others. A WireGuard/Tailscale overlay (`discovery.advertise`) adds encryption
-if the network is not otherwise trusted. Only chat requests (`/v1/*`) check
+if the network is not otherwise trusted. Only model requests (`/v1/*`) check
 `api.api_key`, which must then match on every PC; a signed-in web UI user
 needs no key.
 
