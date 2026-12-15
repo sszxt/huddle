@@ -7,7 +7,7 @@
 # the local network. Re-run it to upgrade. Options after `sh -s --` are passed
 # to `huddle setup`, e.g. `| sh -s -- --cluster lab`.
 #
-#   HUDDLE_REF=v0.2.0   install a tag or branch instead of main. Every PC in a
+#   HUDDLE_REF=v0.3.0   install a tag or branch instead of main. Every PC in a
 #                       cluster must run the same llama.cpp build, which comes
 #                       with Huddle: install the same ref on all of them.
 #   HUDDLE_SOURCE=path  install from a local checkout (for testing a change)
