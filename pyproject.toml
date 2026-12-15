@@ -1,6 +1,6 @@
 [project]
 name = "huddle"
-version = "0.2.0"
+version = "0.3.0"
 description = "Run LLMs across a cluster of Linux machines"
 readme = "README.md"
 license = "MIT"
